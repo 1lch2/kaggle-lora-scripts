@@ -1,0 +1,339 @@
+"""Offline checks: no credentials, remote submissions, model files or GPU required."""
+import json
+import re
+import zipfile
+from datetime import timedelta
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import env_pack
+import jobs
+
+
+def dataset(ref):
+    paths = {"me/photos": ["char/1.png", "char/1.txt"],
+             "me/weights": ["model.safetensors", "vae.safetensors"],
+             "me/text": ["qwen.safetensors"]}
+    return [{"path": name, "bytes": 1} for name in paths[ref]]
+
+
+class JobChecks(TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory()))
+        self.api = Mock()
+        self.api.get_config_value.return_value = "me"
+        self.api.quota_view.return_value.gpu_quota = SimpleNamespace(
+            time_used=timedelta(hours=1), total_time_allowed=timedelta(hours=3),
+            time_reserved=timedelta(minutes=5))
+        self.api.kernels_push.return_value = SimpleNamespace(
+            version_number=1, error="", invalid_dataset_sources=[], invalid_kernel_sources=[])
+        self.api.kernels_status.return_value = SimpleNamespace(
+            status=SimpleNamespace(name="RUNNING"), failure_message="")
+        self.enterContext(patch.dict(sys.modules, {
+            "kaggle": SimpleNamespace(api=self.api), "assets": SimpleNamespace(source_files=dataset)}))
+        self.enterContext(patch.object(jobs, "JOBS", self.base / "jobs"))
+        self.cfg = jobs.defaults() | dict(use_pack=False, data_ref="me/photos", image_dir="char",
+            model_ref="me/weights", model="model.safetensors", vae="vae.safetensors",
+            qwen3_ref="me/text", qwen3="qwen.safetensors", output_name="角色_1",
+            batch_size=3, alpha=12, optimizer="AdamW8bit", scheduler="cosine", seed=0)
+
+    def test_repeat_folders_and_wrapped_zip(self):
+        names = ["外层/" + g + "/1." + ext for g in ("1_low", "3_high") for ext in ("png", "txt")]
+        choice = jobs.training_choices(names, ".txt", False)[0]
+        self.assertEqual(choice["count"], 2)
+        self.assertEqual([g["repeats"] for g in choice["groups"]], [1, 3])
+        root = self.base / "datasets" / "me"
+        photos = root / "photos"
+        for name in names:
+            f = photos / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("sample")
+        with zipfile.ZipFile(photos / "data.zip", "w") as z:
+            for name in names:
+                z.write(photos / name, name)
+        for ref in ("me/weights", "me/text"):
+            for row in dataset(ref):
+                f = root / ref.split("/")[1] / row["path"]
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+        def entries(ref):
+            if ref == "me/photos":
+                return [{"path": n} for n in names + ["data.zip"]]
+            return dataset(ref)
+        self.enterContext(patch("assets.source_files", entries))
+        self.enterContext(patch("tempfile.tempdir", str(self.base)))
+        for zipped in (False, True):
+            cfg = jobs.normalize(self.cfg | dict(
+                image_dir="data.zip" if zipped else choice["path"], data_zip=zipped,
+                data_groups=[] if zipped else choice["groups"], repeats=9,
+                advanced={"cache_latents": True, "cache_latents_to_disk": True}))
+            self.assertEqual(jobs._check_sources(cfg), 0 if zipped else 2)
+            cells = {c.id:c.source for c in jobs._generate(cfg, "me/repeats")[0].cells}
+            scope = dict()
+            exec(cells["parameters"].replace('"/kaggle/input"', repr(str(self.base))), scope)
+            exec(cells["inspect"], scope)
+            scope["check_inputs"]()
+            exec(cells["train"].split("\nif RUN_TRAINING:",1)[0], scope)
+            scope["prepare_run"](self.base)
+            subsets = tomllib.loads((self.base / "dataset.toml").read_text("utf8"))["datasets"][0]["subsets"]
+            self.assertEqual([g["num_repeats"] for g in subsets], [1,3])
+            self.assertEqual([Path(g["image_dir"]).name for g in subsets], ["1_low","3_high"])
+            for g in subsets:
+                self.assertTrue((Path(g["image_dir"]) / "1.txt").exists())
+        names.remove("外层/3_high/1.txt")
+        with self.assertRaisesRegex(ValueError, "缺少标签"):
+            jobs._check_sources(self.cfg | dict(image_dir=choice["path"], data_groups=choice["groups"]))
+
+    def test_tensorboard_metrics_live_and_completed(self):
+        data = ['LORA_TB {"step":2,"values":{"loss":0.3,"bad":NaN}}',
+                'LORA_TB {"step":1,"values":{"loss":1}}',
+                'LORA_TB {"step":2,"values":{"loss":0.2,"lr":0.001}}',
+                'LORA_TB {invalid}']
+        events = [{"data": line} for line in data] + [{"data":"filler" * 28000}]
+        self.api.kernels_logs_stream.return_value = iter(events)
+        series = {}
+        jobs._follow("me/job/1", jobs.deque(maxlen=1), series)
+        self.assertEqual(series, {"loss": {1:1,2:0.2}, "lr": {2:0.001}})
+        self.api.kernels_logs.return_value = json.dumps(events)
+        with patch.object(jobs, "_lookup", return_value=dict(engine="anima", state="COMPLETE",
+                                                           ref="me/job", version=1)):
+            self.assertEqual(jobs.metrics("me/job")["series"]["loss"], [(1,1),(2,0.2)])
+            self.api.kernels_logs.assert_called_once_with("me/job/1")
+
+    def test_generated_notebook_matches_preview(self):
+        self.enterContext(patch.object(env_pack, "status", return_value={"ready": True}))
+        for engine in ("sdxl", "anima"):
+            with self.subTest(engine=engine):
+                plan = jobs.preview(self.cfg | {"engine": engine, "use_pack": engine == "anima"})
+                cfg = plan["cfg"]
+                nb, meta = jobs._generate(cfg, "me/test-job")
+                self.assertTrue(meta["is_private"] and meta["enable_gpu"])
+                expected_sources = {r for r, _ in jobs._inputs(cfg).values()}
+                if cfg["use_pack"]:
+                    expected_sources.add(f"me/lora-next-runtime-{env_pack._key(nb)}")
+                self.assertEqual(set(meta["dataset_sources"]), expected_sources)
+                self.assertEqual(meta["kernel_sources"], [])
+                cells = {cell.id: cell.source for cell in nb.cells}
+                self.assertEqual("PACK_REF =" in cells["provision"], cfg["use_pack"])
+                self.assertEqual('"pip", "install"' in cells["provision"], not cfg["use_pack"])
+                self.assertEqual('engine.install_commands' in cells["provision"], not cfg["use_pack"])
+                self.assertIn("{BATCH_SIZE}", cells["inspect"])
+                root = self.base / engine
+                for name, (ref, rel) in jobs._inputs(cfg).items():
+                    mount = root / "datasets" / ref if engine == "anima" else root / ref.split("/")[1]
+                    target = mount / rel
+                    if name == "IMAGE_DIR":
+                        target.mkdir(parents=True)
+                        (target / "1.png").touch()
+                        (target / "1.txt").touch()
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.touch()
+                scope = {}
+                exec(cells["parameters"].replace('"/kaggle/input"', repr(str(root))), scope)
+                self.assertIs(scope["RUN_TRAINING"], True)
+                exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
+                # Execute only config creation. No subprocess invocation or training.
+                prepare, launch = cells["train"].split("\nif RUN_TRAINING:", 1)
+                self.assertIn('run([PYTHON, ENTRIES[ENGINE], "--config_file", config_path])', launch)
+                exec(prepare, scope)
+                scope["PRECISION"] = "fp16"
+                path = scope["prepare_run"](root)
+                train = tomllib.loads(path.read_text(encoding="utf-8"))
+                data = tomllib.loads((root / "dataset.toml").read_text(encoding="utf-8"))
+                expected = tomllib.loads(plan["toml"])
+                self.assertEqual(train.keys(), expected.keys())
+                for k, v in jobs._settings(cfg).items():
+                    self.assertEqual(train[k], v)
+                self.assertEqual("qwen3" in train, engine == "anima")
+                self.assertEqual(train["network_alpha"], 12)
+                self.assertEqual(train["train_batch_size"], 3)
+                self.assertEqual(data["datasets"][0]["batch_size"], 3)
+                self.assertEqual(data["datasets"][0]["subsets"][0]["image_dir"], scope["IMAGE_DIR"])
+
+    def test_partial_presets_and_preflight_rejections(self):
+        self.assertTrue(jobs.preview({})["missing"])
+        for invalid in ({"model": "../x.safetensors"}, {"image_dir": "/tmp"},
+                        {"use_pack": "false"}, {"epochs": True}, {"batch_size": 0},
+                        {"scheduler": "__import__"}, {"data_ref": "me/a/b"},
+                        {"seed": 2**32}, {"learning_rate": float("nan")}, {"model": ""},
+                        {"model": "not-present.safetensors"}, {"image_dir": "."},
+                        {"output_name": "x\nraise Exception()"}):
+            with self.subTest(invalid), self.assertRaises(ValueError):
+                jobs.submit(self.cfg | invalid)
+        with patch.object(env_pack, "status", return_value={"ready": False}), self.assertRaises(ValueError):
+            jobs.submit(self.cfg | {"use_pack": True})
+        self.api.quota_view.return_value.gpu_quota.time_reserved = timedelta(hours=2)
+        with self.assertRaises(ValueError):
+            jobs.submit(self.cfg)
+        self.api.kernels_push.assert_not_called()
+
+    def test_dual_gpu_launch_and_runtime_files(self):
+        self.enterContext(patch.object(env_pack, "status", return_value={"ready": True}))
+        for n in (1, 2):
+            with self.subTest(cards=n):
+                a = dict(lora_type="tlora", tlora_min_rank=3, gradient_accumulation_steps=4,
+                         enable_preview=True, positive_prompts="blue sky", negative_prompts="rain",
+                         save_every_n_epochs="", save_every_n_steps=25, cache_latents_to_disk=True,
+                         prefer_json_caption=True, optimizer_args_custom=["weight_decay=0.1"],
+                         ui_custom_params="max_grad_norm = 0.5", caption_tag_dropout_rate=0)
+                c = self.cfg | dict(num_gpus=n, height=1024, advanced=a, optimizer="Prodigy", use_pack=True)
+                plan = jobs.preview(c)
+                nb, meta = jobs._generate(c, "me/test-job")
+                self.assertFalse(meta["enable_internet"])
+                cells = {cell.id: cell.source for cell in nb.cells}
+                self.assertNotIn('CUDA_VISIBLE_DEVICES="0"', cells["provision"])
+                self.assertIn("len(DEVICES) < NUM_GPUS", cells["preflight"])
+                root = self.base / f"run-{n}"
+                for name, (ref, rel) in jobs._inputs(c).items():
+                    target = root / "datasets" / ref / rel
+                    if name == "IMAGE_DIR":
+                        target.mkdir(parents=True)
+                        (target / "1.png").touch()
+                        (target / "1.json").write_text('{"tags":["blue","sky"]}')
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.touch()
+                scope = {}
+                exec(cells["parameters"].replace('"/kaggle/input"', repr(str(root))), scope)
+                exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
+                calls = []
+                def fake_run(cmd):
+                    calls.append(cmd)
+                    (cmd[-1].parent / "out.safetensors").touch()
+                scope.update(run=fake_run, GPU="T4", PYTHON="python", PRECISION="fp16", ENV={})
+                with patch("tempfile.mkdtemp", return_value=str(root)):
+                    exec(cells["train"], scope)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual("--multi_gpu" in calls[0], n == 2)
+                if n == 2:
+                    self.assertEqual(calls[0][calls[0].index("--num_processes")+1], "2")
+                else:
+                    self.assertEqual(scope["ENV"]["CUDA_VISIBLE_DEVICES"], "0")
+                path = calls[0][-1]
+                train = tomllib.loads(path.read_text(encoding="utf8"))
+                data = tomllib.loads((path.parent / "dataset.toml").read_text(encoding="utf8"))
+                self.assertEqual(data["datasets"][0]["resolution"], [768, 1024])
+                self.assertEqual((root / "IMAGE_DIR/1.txt").read_text(), "blue, sky")
+                self.assertEqual(train["network_module"], "networks.tlora_anima")
+                self.assertEqual(train["tlora_min_rank"], 3)
+                self.assertNotIn("save_every_n_epochs", train)
+                self.assertEqual(train["save_every_n_steps"], 25)
+                self.assertEqual(train["max_grad_norm"], 0.5)
+                self.assertEqual(train["optimizer_args"][-1], "weight_decay=0.1")
+                self.assertEqual(Path(train["sample_prompts"]).read_text(encoding="utf8").strip(), plan["prompt"])
+                self.assertIn("blue sky --n rain", plan["prompt"])
+                self.assertEqual(train.keys(), tomllib.loads(plan["toml"]).keys())
+
+    def test_branches_extra_inputs_and_rejections(self):
+        a = dict(network_module="networks.dylora", dylora_unit=8, sdxl_prediction_type="v_prediction",
+                 enable_base_weight=True, base_weights="other/loras/base.safetensors",
+                 base_weights_multiplier="0.7", network_weights="me/loras/old.safetensors",
+                 reg_data_dir="me/reg/regular", resume="me/state/last", enable_preview=False,
+                 positive_prompts="hidden", lycoris_algo="lokr", lokr_factor=4)
+        c = self.cfg | dict(engine="sdxl", advanced=a)
+        plan = jobs.preview(c)
+        settings = tomllib.loads(plan["toml"])
+        self.assertTrue(settings["v_parameterization"])
+        self.assertEqual(settings["network_args"], ["unit=8"])
+        self.assertNotIn("sample_prompts", settings)
+        self.assertNotIn("lokr_factor", settings)
+        self.assertEqual(settings["base_weights_multiplier"], [0.7])
+        self.assertEqual(settings["base_weights"], ["/kaggle/input/datasets/other/loras/base.safetensors"])
+        self.assertTrue(tomllib.loads(plan["dataset_toml"])["datasets"][0]["subsets"][1]["is_reg"])
+        self.assertTrue({"other/loras", "me/loras", "me/reg", "me/state"} <= set(plan["sources"]))
+        for bad in [dict(num_gpus=3), dict(advanced={"shuffle_caption": True}),
+                    dict(advanced={"network_weights": "me/a/../bad"}), dict(advanced={"wandb_api_key": "x"}),
+                    dict(advanced={"lora_type": "vera"}), dict(advanced={"color_aug": True}),
+                    dict(advanced={"vae_chunk_size": 3}), dict(advanced={"mixed_precision": "bf16"}),
+                    dict(advanced={"ui_custom_params": 'output_dir = "/tmp"'}),
+                    dict(advanced={"log_with": "other"})]:
+            with self.subTest(bad), self.assertRaises(ValueError):
+                jobs.preview(self.cfg | bad)
+
+    def test_private_dataset_required_and_reused(self):
+        key = env_pack._key(env_pack.nbformat.read(env_pack.TEMPLATE, 4))
+        _, dataset_ref = env_pack._identity(key)
+        item = {"ref": dataset_ref, "private": False}
+        files = [{"path": f"core-{key}.pack"}]
+        with patch.dict(sys.modules, {"assets": SimpleNamespace(
+                list_sources=lambda: [item], source_files=lambda _: files)}):
+            self.assertEqual(env_pack.build()["state"], "CONFLICT")
+            item["private"] = True
+            self.api.dataset_status.return_value = "processing"
+            self.assertFalse(env_pack.build()["ready"])
+            self.api.dataset_status.return_value = "ready"
+            self.assertEqual(env_pack.build()["state"], "CONFLICT")
+            files.append({"path": "env-manifest.json"})
+            self.assertTrue(env_pack.build()["ready"])
+        self.api.kernels_push.assert_not_called()
+
+    def test_cpu_builder_has_no_training_inputs(self):
+        template = env_pack.nbformat.read(env_pack.TEMPLATE, 4)
+        key = env_pack._key(template)
+        ref, dataset_ref = env_pack._identity(key)
+        absent = env_pack._result(ref, dataset_ref, "ABSENT", "")
+        with patch.object(env_pack, "status", return_value=absent), patch.object(env_pack, "ROOT", self.base):
+            self.assertEqual(env_pack.build()["state"], "QUEUED")
+        folder = Path(self.api.kernels_push.call_args.args[0])
+        meta = json.loads((folder / "kernel-metadata.json").read_text())
+        self.assertTrue(meta["is_private"] and meta["enable_internet"])
+        self.assertFalse(meta["enable_gpu"] or meta["enable_tpu"])
+        self.assertFalse(meta["dataset_sources"] or meta["kernel_sources"])
+        nb = env_pack.nbformat.read(folder / meta["code_file"], 4)
+        self.assertIn('OWNER = "me"', nb.cells[1].source)
+        self.assertIn("public=False", nb.cells[-1].source)
+        for cell in nb.cells[1:]:
+            compile(cell.source, cell.id, "exec")
+
+    def test_original_notebook_follows_latest(self):
+        template = self.base / "template"
+        template.mkdir()
+        (template / "kernel-metadata.json").write_text('{"id":"me/original"}')
+        with patch.object(jobs, "TEMPLATE", template):
+            jobs._save(dict(engine="check", ref="me/original", version=1, created=""))
+            self.api.kernels_status.return_value.status.name = "COMPLETE"
+            self.api.kernels_logs.return_value = "latest"
+            self.assertEqual(jobs.logs("me/original"), "latest")
+            self.api.kernels_status.assert_called_once_with("me/original")
+            self.api.kernels_logs.assert_called_once_with("me/original")
+
+    def test_quota_duplicate_guard_and_version_pinning(self):
+        record = jobs.submit(self.cfg)
+        self.assertEqual(self.api.kernels_push.call_args.kwargs["timeout"], str(115 * 60))
+        self.assertEqual(record["count"], 1)
+        self.assertEqual(jobs.list_jobs()[0]["ref"], record["ref"])
+        with self.assertRaises(ValueError):
+            jobs.submit(self.cfg)
+        self.api.kernels_push.assert_called_once()
+        self.api.kernels_status.assert_called_once_with(record["ref"] + "/1")
+        with self.assertRaises(ValueError):
+            jobs.status("someone/other")
+        self.api.kernels_status.return_value.status.name = "COMPLETE"
+        self.api.kernels_logs.return_value = json.dumps([{"data": "check\n"}, {"data": "成功"}])
+        self.assertEqual(jobs.logs(record["ref"]), "check\n成功")
+        self.api.kernels_logs.assert_called_once_with(record["ref"] + "/1")
+
+    def test_rejected_submission_can_retry_and_download_safely(self):
+        self.api.kernels_push.return_value.error = "Rejected"
+        with self.assertRaisesRegex(ValueError, "Rejected"):
+            jobs.submit(self.cfg)
+        self.assertEqual(jobs.logs(jobs.list_jobs()[0]["ref"]), "Rejected")
+        self.api.kernels_push.return_value.error = ""
+        ref = jobs.submit(self.cfg)["ref"]
+        self.api.kernels_status.return_value.status.name = "COMPLETE"
+        def output(version, path, file_pattern, page_size):
+            self.assertEqual(version, ref + "/1")
+            for unsafe in ("/etc/model.toml", "../test.toml", "a/../model.log", "a:b.safetensors"):
+                self.assertIsNone(re.search(file_pattern, unsafe))
+            weight = "lora/角色_1-20261220-112233/角色_1.safetensors"
+            self.assertIsNotNone(re.search(file_pattern, weight))
+            return [str(Path(path) / weight)], ""
+        self.api.kernels_output.side_effect = output
+        with patch.object(jobs, "ROOT", self.base), patch.object(jobs, "OUTPUT", self.base / "output"):
+            self.assertNotEqual(jobs.download(ref)["path"], jobs.download(ref)["path"])

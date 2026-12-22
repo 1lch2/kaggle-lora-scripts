@@ -1,0 +1,536 @@
+'use strict'
+const $ = (s, root = document) => root.querySelector(s)
+const $$ = (s, root = document) => [...root.querySelectorAll(s)]
+const esc = (s) =>
+  String(s ?? '').replace(
+    /[<>&"']/g,
+    (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' })[ch],
+  )
+const paths = {
+  sliders: 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7zM13 10h4v4h-4zM7 16h4v4H7z',
+  images:
+    'M7 3h12q2 0 2 2v12q0 2-2 2H7q-2 0-2-2V5q0-2 2-2zM2 8v11q0 3 3 3h11M5 15l4-4 4 4 3-3 5 5M14 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0',
+  cube: 'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4-17.7 9 5',
+  activity: 'M3 12a9 9 0 1 1 2.7 6.4M3 5v7h6m3-5v6l4 2',
+  chart: 'M3 3v18h18M6 15l5-6 4 3 6-8',
+  layers: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  chip: 'M7 5h10q2 0 2 2v10q0 2-2 2H7q-2 0-2-2V7q0-2 2-2M9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
+  close: 'M6 6l12 12M6 18 18 6',
+  check: 'm4 12 5 5L20 6',
+  right: 'm9 6 6 6-6 6',
+  down: 'm6 9 6 6 6-6',
+  refresh: 'M21 4v6h-6m6 0A9 9 0 0 0 4 7M3 20v-6h6m-6 0a9 9 0 0 0 17 3',
+  lock: 'M7 10V7a5 5 0 1 1 10 0v3M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2M12 14v3',
+  play: 'M6 4q0-1 1 0l13 8-13 8q-1 1-1 0z',
+  undo: 'M4 3v6h6M4 9a9 9 0 1 1 0 7',
+  folder: 'M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2zM3 10h18',
+  code: 'M8 6l-6 6 6 6m8-12 6 6-6 6M14 3l-4 18',
+  bookmark: 'M6 3h12v18l-6-4-6 4z',
+  save: 'M4 3h12l5 5v13H3V3zM8 3v6h8V3M7 21v-7h10v7',
+  file: 'M5 2h9l5 5v15H5zM14 2v6h5m-10 5h6m-6 4h4',
+  plus: 'M12 4v16M4 12h16',
+  external: 'M13 4h7v7M20 4l-10 10M9 5H4v15h15v-5',
+  upload: 'M12 16V3m-5 5 5-5 5 5M3 15v5h18v-5',
+  download: 'M12 3v13m-5-5 5 5 5-5M3 15v5h18v-5',
+  cloud: 'M6 18a5 5 0 0 1-1-9.9A7 7 0 0 1 18 9a4.5 4.5 0 1 1 0 9z',
+  trash: 'M3 6h18M9 3h6M6 6l1 15h10l1-15M10 10v7m4-7v7',
+  clock: 'M3 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0M12 7v6l4 2',
+}
+const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`
+$$('[data-icon]').forEach((el) => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)))
+const btn = (id, text, symbol = '', cls = '') =>
+  `<button type="button" id="${id}" class="${cls}">${symbol ? icon(symbol) : ''}${text}</button>`
+const outLink = (url, text = '在 Kaggle 打开') =>
+  /^https:\/\/www\.kaggle\.com\//.test(url)
+    ? `<a class="button" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${text} ${icon('external')}</a>`
+    : ''
+const pairs = (obj) =>
+  Object.entries(obj)
+    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`)
+    .join('')
+const bytes = (n) => {
+  const i = Math.min(4, Math.floor(Math.log(Math.max(n || 1, 1)) / Math.log(1024)))
+  return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`
+}
+const dateText = (value) =>
+  value
+    ? new Date(value).toLocaleString('zh-CN', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : ''
+const dialog = $('#dialog'),
+  body = $('#dialog-body'),
+  footer = $('#dialog-footer')
+const form = $('#training-form'),
+  fields = form.elements
+let defaultCfg,
+  account,
+  draftKey,
+  quota,
+  pack,
+  page,
+  cfg,
+  imageCount = 0,
+  toastTimer
+const titles = { train: '训练配置', data: '训练集', model: '模型库', jobs: '任务记录', tensorboard: 'TensorBoard', env: '运行环境' }
+const slots = { data: '训练集', model: '底模', vae: 'VAE', qwen3: 'Qwen3 文本编码器' }
+const slotPaths = { data: 'image_dir', model: 'model', vae: 'vae', qwen3: 'qwen3' }
+const slotRef = (key) => cfg[key + '_ref'] || (['vae', 'qwen3'].includes(key) ? cfg.model_ref : '')
+async function api(route, data) {
+  const res = await fetch(
+    '/api/' + route,
+    data === undefined
+      ? {}
+      : {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        },
+  )
+  const value = await res.json()
+  if (!res.ok) throw Error(value.error || '请求失败，请重新尝试')
+  return value
+}
+function toast(message) {
+  const el = $('#toast')
+  el.textContent = message
+  el.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (el.hidden = true), 4800)
+}
+function error(err) {
+  if (!dialog.open) return toast(err.message)
+  const box = $('#dialog-error')
+  box.hidden = false
+  box.textContent = err.message
+  box.scrollIntoView({ block: 'nearest' })
+}
+async function busy(el, fn, label = '处理中…') {
+  if (el.disabled) return
+  const old = el.innerHTML
+  el.disabled = true
+  el.textContent = label
+  $('#dialog-error').hidden = true
+  try {
+    await fn()
+  } catch (err) {
+    error(err)
+  } finally {
+    el.innerHTML = old
+    el.disabled = false
+  }
+}
+function action(selector, fn, label) {
+  $(selector).onclick = (e) => busy(e.currentTarget, fn, label)
+}
+function modal(title, html, buttons = '', wide = false) {
+  $('#dialog-title').textContent = title
+  $('#dialog-error').hidden = true
+  body.innerHTML = html
+  footer.innerHTML = buttons
+  dialog.classList.toggle('wide', wide)
+  if (!dialog.open) dialog.showModal()
+  else ($('[autofocus]', dialog) || $('.icon', dialog)).focus()
+  dialog.scrollTop = 0
+}
+const cancel = '<form method="dialog"><button autofocus>取消</button></form>'
+function confirmAction(title, html, label, fn) {
+  modal(title, html, cancel + btn('confirm', label, '', 'primary'))
+  action('#confirm', fn, '请稍候…')
+}
+function drawSurface() {
+  const canvas = document.createElement('canvas')
+  canvas.setAttribute('aria-hidden', 'true')
+  $('.scene').append(canvas)
+  canvas.width = 850
+  canvas.height = 370
+  const ctx = canvas.getContext('2d')
+  const shade = ctx.createLinearGradient(180, 340, 805, 165)
+  shade.addColorStop(0, 'rgba(157,148,255,0)')
+  shade.addColorStop(0.46, 'rgba(147,143,255,.46)')
+  shade.addColorStop(1, 'rgba(203,184,255,.96)')
+  ctx.strokeStyle = shade
+  for (let i = 0; i < 38; i++) {
+    ctx.beginPath()
+    ctx.lineWidth = 1.6
+    for (let x = 150; x < 860; x += 4) {
+      const a = i / 38
+      const y =
+        328 +
+        i * 2.5 +
+        Math.sin(x / 100 - 1.1 + a * 3.2) * 48 -
+        183 * Math.exp(-(((x - 740 + a * 160) / 136) ** 2)) -
+        49 * Math.exp(-(((x - 438 + a * 100) / 126) ** 2))
+      ctx.lineTo(x, y)
+    }
+    ctx.stroke()
+  }
+}
+function updateQuota(q) {
+  quota = q
+  const left = Math.max(0, q.total - q.used - q.reserved)
+  $('#remaining').innerHTML = `<b>${(left / 3600).toFixed(2)}</b> / ${q.total / 3600} h 剩余`
+  $('#meter').value = q.total ? left / q.total : 0
+  $('#reset').textContent = q.refresh ? dateText(q.refresh) + ' 重置' : ''
+  $('#connection').textContent = 'Kaggle 已连接'
+  $('#connection').className = 'small connected'
+  $('#username').textContent = q.username
+  if (page === 'env') renderEnv()
+}
+async function refreshQuota() {
+  try {
+    updateQuota(await api('quota'))
+  } catch (e) {
+    $('#connection').textContent = '连接失败'
+    $('#connection').className = 'small'
+    $('#remaining').textContent = '暂时无法读取'
+    $('#reset').textContent = e.message
+    quota = null
+    $('#meter').value = 0
+  }
+}
+$('#refresh-quota').onclick = () => refreshQuota()
+function cacheDraft() {
+  localStorage.setItem(draftKey, JSON.stringify({ cfg, imageCount, engineDrafts }))
+  $('#draft').innerHTML = icon('check') + '草稿已保存'
+}
+function applyConfig(data, count = 0) {
+  cfg = { ...defaultCfg, ...data, advanced: { ...data?.advanced } }
+  imageCount = count
+  engineDrafts = {}
+  $('#parameter-query').value = ''
+  drawParameters()
+  for (const [key, v] of Object.entries(cfg)) {
+    const field = fields.namedItem(key)
+    if (!field) continue
+    if (field.type === 'checkbox') field.checked = v
+    else field.value = key === 'height' && !v ? '' : String(v)
+  }
+  renderSlots()
+  summary()
+}
+function takeConfig() {
+  for (const [key, v] of Object.entries(defaultCfg)) {
+    const field = fields.namedItem(key)
+    if (field?.type === 'checkbox') {
+      if (!field.disabled) cfg[key] = field.checked
+    } else if (field)
+      cfg[key] =
+        typeof v === 'number'
+          ? Number(field.value)
+          : typeof v === 'boolean'
+            ? field.value === 'true'
+            : field.value
+  }
+  return cfg
+}
+async function recount() {
+  const { data_ref: ref, image_dir: dir } = cfg
+  if (!ref) return
+  const current = cfg
+  try {
+    const {choices} = await trainingInputs(ref)
+    if (current !== cfg || ref !== cfg.data_ref || dir !== cfg.image_dir) return
+    const item = choices.find(i => i.path === dir && !!i.groups === !!cfg.data_groups.length && !!i.archive === cfg.data_zip)
+    imageCount = item?.count || 0
+    if (item?.groups) cfg.data_groups = item.groups
+    renderSlots()
+    summary()
+  } catch {
+    if (current === cfg && ref === cfg.data_ref && dir === cfg.image_dir) {
+      imageCount = 0
+      summary()
+    }
+  }
+}
+function setAsset(key, ref, path, item = {}) {
+  cfg[key + '_ref'] = ref
+  cfg[slotPaths[key]] = path
+  if (key === 'data') {
+    imageCount = item.count || 0
+    cfg.data_groups = item.groups || []
+    cfg.data_zip = !!item.archive
+  }
+  renderSlots()
+  summary()
+  cacheDraft()
+}
+function renderSlots() {
+  const hints = {
+    data: '选择训练集、重复次数目录或 ZIP',
+    model: '选择 .safetensors 底模',
+    vae: '选择 VAE 权重',
+    qwen3: '选择 Qwen3 权重',
+  }
+  const symbols = { data: 'images', model: 'cube', vae: 'layers', qwen3: 'file' }
+  const sdxl = cfg.engine === 'sdxl'
+  for (const [key, label] of Object.entries(slots)) {
+    const el = $('#slot-' + key)
+    el.hidden = key === 'qwen3' && sdxl
+    el.classList.toggle('span', ['data', 'model'].includes(key) || (key === 'vae' && sdxl))
+    const ref = slotRef(key),
+      path = cfg[slotPaths[key]]
+    const title = ref && path ? ref + (path === '.' ? '' : '/' + path) : ''
+    el.innerHTML = `<div class="slot-label"><span class="label" id="label-${key}">${label}${key === 'vae' && sdxl ? '（可选）' : ''}</span>
+      ${title ? '<button type="button" class="bare">清除</button>' : ''}</div>
+      <button class="slot ${title ? 'filled' : ''}" type="button" aria-labelledby="label-${key} val-${key}" title="${esc(title || hints[key])}">
+      ${icon(symbols[key])}<span id="val-${key}">${esc(title || hints[key])}</span>${icon('down')}</button>`
+    $('.slot', el).onclick = () => openPicker(key)
+    if (title) $('.bare', el).onclick = () => setAsset(key, '', key === 'data' ? '.' : '')
+  }
+  const grouped = cfg.data_groups.length > 0
+  fields.namedItem('repeats').disabled = grouped
+  $('#repeat-label').textContent = grouped ? '重复次数 · 按目录' : cfg.data_zip ? '重复次数 · 无前缀时' : '重复次数 · Repeats'
+  const info = $('#data-layout')
+  info.hidden = !grouped && !cfg.data_zip
+  if (cfg.data_zip) info.textContent = '云端会解压 ZIP，读取各图片目录的重复次数和标签。实际张数和步数在训练日志中显示。'
+  else if (grouped) {
+    info.innerHTML = `<div class="row"><strong>${cfg.data_groups.length} 个训练目录 · 每轮 ${weightedSamples()} 个样本</strong>
+      <button type="button" class="bare link" id="choose-folder">改选单个目录</button></div>
+      <dl>${cfg.data_groups.map(g => `<dt>${esc(g.name)}</dt><dd>${g.count} 张 × ${g.repeats} = ${g.count * g.repeats}</dd>`).join('')}</dl>`
+    action('#choose-folder', async () => {
+      const ref = cfg.data_ref
+      const {files, choices} = await trainingInputs(ref)
+      if (cfg.data_ref === ref) pickFiles('data', ref, files, choices, true)
+    })
+  }
+}
+function weightedSamples() {
+  return cfg.data_groups.length
+    ? cfg.data_groups.reduce((total, g) => total + g.count * g.repeats, 0)
+    : imageCount * cfg.repeats
+}
+function summary() {
+  const p = parameterValues
+  const batch = cfg.batch_size * cfg.num_gpus * (p.gradient_accumulation_steps || 1)
+  const fixed = p.ui_custom_params?.match(/^\s*max_train_steps\s*=\s*(\d+)/m)
+  const steps = fixed ? Number(fixed[1]) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.epochs
+  const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
+  $('#summary').innerHTML = pairs({
+    训练方式: (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
+    训练图片: cfg.data_zip ? 'ZIP · 云端统计' : imageCount ? imageCount + ' 张' : cfg.data_ref ? '待核对' : '未选择',
+    有效批量: batch || '—',
+    预计总步数: steps && Number.isFinite(steps) ? (fixed ? '' : '≈ ') + steps.toLocaleString() : '—',
+    保存间隔: save.join(' / ') || '训练结束时',
+  })
+  $('#gpu-title').textContent = 'Tesla T4 × ' + cfg.num_gpus
+  $('#hardware').textContent = cfg.num_gpus === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
+  const net = fields.namedItem('internet')
+  net.disabled = !cfg.use_pack || cfg.engine === 'sdxl'
+  net.checked = net.disabled || cfg.internet
+  $('#network-hint').textContent = !cfg.use_pack ? '在线安装需要联网' : cfg.engine === 'sdxl' ? '联网获取 SDXL 分词器' : cfg.internet ? '允许云端任务访问网络' : '从私有 Dataset 离线运行'
+  const hints = []
+  if (cfg.optimizer.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
+  if (cfg.optimizer === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
+  if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
+  if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
+  if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
+  $('#training-tips').hidden = !hints.length
+  $('#training-tips').textContent = hints.join(' ')
+  $('#hint').textContent =
+    cfg.use_pack && pack && !pack.ready ? '环境 Dataset 尚未就绪，请在运行环境页检查状态' : '确认提交后才会使用 GPU 配额'
+}
+form.oninput = (e) => {
+  if (e.target.id === 'parameter-query') return filterParameters()
+  const old = cfg.engine
+  takeConfig()
+  if (e.target.hasAttribute('data-option')) readParameter(e.target)
+  if (e.target.name === 'engine') switchEngine(old)
+  else syncParameters()
+  summary()
+  if (form.matches(':valid')) cacheDraft()
+  else $('#draft').textContent = '参数待修正'
+}
+$('#restore').onclick = () => {
+  const keys = [
+    'advanced',
+    'height',
+    'resolution',
+    'epochs',
+    'rank',
+    'alpha',
+    'learning_rate',
+    'repeats',
+    'seed',
+    'batch_size',
+    'scheduler',
+    'optimizer',
+  ]
+  applyConfig({ ...cfg, ...Object.fromEntries(keys.map((k) => [k, defaultCfg[k]])) }, imageCount)
+  cacheDraft()
+}
+form.onsubmit = async (e) => {
+  e.preventDefault()
+  await busy(
+    $('.submit'),
+    async () => {
+      const plan = await api('preview', { cfg: takeConfig() })
+      if (plan.missing.length) {
+        modal(
+          '请先补全训练输入',
+          `<p>还需要选择${esc(plan.missing.join('、'))}。</p>`,
+          cancel + btn('fill', '去选择', 'right', 'primary'),
+        )
+        $('#fill').onclick = () =>
+          openPicker({ 训练集: 'data', 底模: 'model', VAE: 'vae', Qwen3: 'qwen3' }[plan.missing[0]])
+        return
+      }
+      if (cfg.use_pack && !pack?.ready) throw Error('请刷新运行环境状态或切换到在线安装')
+      const q = await api('quota')
+      updateQuota(q)
+      const remaining = (q.total - q.used - q.reserved) / 60
+      if (remaining < 1) throw Error('GPU 配额不足 1 分钟')
+      const c = plan.cfg
+      const inputs = Object.entries(slots)
+        .filter(([k]) => k === 'data' || c[slotPaths[k]])
+        .map(([k, label]) => [label, (c[k + '_ref'] || c.model_ref) + '/' + c[slotPaths[k]]])
+      confirmAction(
+        '确认启动 T4 × ' + c.num_gpus + ' 训练',
+        `<div class="block"><p class="notice">将在 ${esc(q.username)} 下创建新的私密 Notebook，开始后消耗本周 GPU 配额。关闭本地页面不会停止云端任务。</p>
+      <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? '私有环境 Dataset' : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
+        '确认提交训练',
+        async () => {
+          const saved = await api('submit', { cfg: c, confirm: 'T4' })
+          dialog.close()
+          location.hash = 'jobs'
+          toast('已提交 ' + saved.ref)
+        },
+      )
+    },
+    '正在检查…',
+  )
+}
+async function showToml() {
+  if (!form.reportValidity()) return
+  const p = await api('preview', { cfg: takeConfig() })
+  modal(
+    '训练配置预览',
+    `<div class="block"><p class="muted">云端按挂载位置解析路径。${p.stage ? '图文会暂存到可写临时目录。' : ''}可导入的本地预设请在「预设管理」中导出。</p>
+    <h3>train.toml</h3><pre class="log" tabindex="0" aria-label="训练配置">${esc(p.toml)}</pre><h3>dataset.toml</h3>
+    <pre class="log" tabindex="0" aria-label="数据集配置">${esc(p.dataset_toml)}</pre>${p.prompt ? '<h3>sample-prompts.txt</h3><pre class="log" tabindex="0">' + esc(p.prompt) + '</pre>' : ''}</div>`,
+    '',
+    true,
+  )
+}
+async function presets() {
+  const names = await api('presets')
+  modal(
+    '预设管理',
+    `<div class="block"><div class="path-row"><label>预设名称<input id="preset-name" placeholder="例如 Anima 人物训练" maxlength="48" autofocus></label>${btn('save-preset', '保存当前配置', 'save', 'primary')}</div>
+    <div>${names.length ? names.map((n, i) => `<div class="line row"><strong>${esc(n)}</strong><div class="actions">${btn('load' + i, '载入')}<button class="icon danger" id="del${i}" aria-label="删除预设 ${esc(n)}">${icon('trash')}</button></div></div>`).join('') : '<p class="muted">暂无本地预设</p>'}</div>
+    <div class="notice">导入与导出使用本工作台的 TOML 预设格式，包含全部训练参数和 Kaggle 资源路径。</div></div>`,
+    '<input id="import-file" type="file" accept=".toml" hidden>' +
+      btn('import', '导入 TOML', 'upload') +
+      btn('export', '导出当前预设', 'download'),
+  )
+  const apply = (data) => {
+    applyConfig(data)
+    cacheDraft()
+    dialog.close()
+    toast('已载入预设')
+    recount()
+  }
+  names.forEach((name, i) => {
+    action('#load' + i, async () => apply(await api('presets', { action: 'load', name })))
+    $('#del' + i).onclick = () =>
+      confirmAction(
+        '删除本地预设',
+        `<p>删除「${esc(name)}」？此操作不会影响已提交的任务。</p>`,
+        '确认删除',
+        async () => {
+          await api('presets', { action: 'delete', name, confirm: true })
+          await presets()
+        },
+      )
+  })
+  action('#save-preset', async () => {
+    const name = $('#preset-name').value.trim()
+    const save = async (overwrite) => {
+      await api('presets', { action: 'save', name, cfg: takeConfig(), overwrite })
+      dialog.close()
+      toast('已保存预设 ' + name)
+    }
+    if (names.some((n) => n.toLowerCase() === name.toLowerCase()))
+      confirmAction('覆盖本地预设', `<p>将「${esc(name)}」替换为当前配置？</p>`, '确认覆盖', () => save(true))
+    else await save(false)
+  })
+  $('#import').onclick = () => $('#import-file').click()
+  $('#import-file').onchange = async (e) => {
+    const file = e.target.files[0]
+    e.target.value = ''
+    if (!file) return
+    try {
+      if (file.size > 100000) throw Error('预设文件过大')
+      apply(await api('presets', { action: 'import', text: await file.text() }))
+    } catch (err) {
+      error(err)
+    }
+  }
+  action('#export', async () => {
+    const { text } = await api('presets', { action: 'export', cfg: takeConfig() })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/toml' }))
+    a.download = cfg.output_name + '.toml'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+  })
+}
+function route() {
+  if (page === 'tensorboard') stopMetrics()
+  page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : 'train'
+  if (dialog.open) dialog.close()
+  $$('nav a').forEach((el) =>
+    el.hash === '#' + page ? el.setAttribute('aria-current', 'page') : el.removeAttribute('aria-current'),
+  )
+  $('#title').textContent = titles[page]
+  document.title = titles[page] + ' · LoRA Studio'
+  $('#subtitle').textContent =
+    {
+      train: !cfg.model_ref && !cfg.data_ref ? '首次使用请先在「运行环境」核对账号和配额，再选择模型和训练集。' : '',
+      data: '预览图文对，上传到新的 Kaggle 私有 Dataset。',
+      model: '管理底模、VAE 和文本编码器权重。',
+      jobs: '查看训练状态、运行日志和输出文件。',
+      env: '检查 Kaggle 账号、GPU 配额与私有环境包。',
+    }[page] || ''
+  $$('main > section').forEach(
+    (el) => (el.hidden = el.id !== (['data', 'model'].includes(page) ? 'resources' : page)),
+  )
+  $('#header-tools').replaceChildren()
+  if (page === 'train') {
+    $('#header-tools').innerHTML = btn('presets', '预设管理', 'bookmark') + btn('toml', '查看 TOML', 'code')
+    action('#presets', presets)
+    action('#toml', showToml)
+  } else if (page === 'jobs') renderJobs()
+  else if (page === 'tensorboard') renderMetrics()
+  else if (page === 'env') renderEnv()
+  else libraryPage(page)
+  window.scrollTo(0, 0)
+}
+async function init() {
+  drawSurface()
+  try {
+    const boot = await api('config')
+    account = boot.username || '未登录'
+    defaultCfg = boot.defaults
+    schemas = boot.schemas
+    remoteWeights = boot.weights
+    $('#username').textContent = account
+    draftKey = 'lora.studio.' + account
+    const draft = JSON.parse(localStorage.getItem(draftKey) || '{}')
+    applyConfig(draft.cfg || remoteWeights, draft.imageCount)
+    engineDrafts = draft.engineDrafts || {}
+    recount()
+    window.addEventListener('hashchange', route)
+    route()
+    refreshQuota()
+    refreshEnvironment()
+    refreshJobs()
+  } catch (e) {
+    error(e)
+  }
+}
+window.addEventListener('DOMContentLoaded', init)

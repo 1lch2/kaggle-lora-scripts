@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>训练配置 · LoRA Studio</title>
+    <link rel="icon" href="/static/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/static/studio.css" />
+    <link rel="stylesheet" href="/static/metrics.css" />
+    <script defer src="/static/studio.js"></script>
+    <script defer src="/static/parameters.js"></script>
+    <script defer src="/static/library.js"></script>
+    <script defer src="/static/history.js"></script>
+    <script defer src="/static/metrics.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">跳到工作区</a>
+    <aside>
+      <a class="brand" href="#train"
+        ><img src="/static/mark.svg" width="34" height="34" alt="" />LoRA Studio</a
+      >
+      <nav aria-label="主导航">
+        <span class="group">工作区</span>
+        <a href="#train" data-icon="sliders">训练配置</a>
+        <a href="#jobs" data-icon="activity">任务记录</a>
+        <a href="#tensorboard" data-icon="chart">TensorBoard</a>
+        <span class="group">资源管理</span>
+        <a href="#data" data-icon="images">训练集</a>
+        <a href="#model" data-icon="cube">模型库</a>
+        <a href="#env" data-icon="layers">运行环境</a>
+      </nav>
+      <div class="side-end">
+        <section class="quota" aria-label="每周 GPU 配额">
+          <div class="row">
+            <span data-icon="chip">GPU 周配额</span
+            ><button id="refresh-quota" class="icon" data-icon="refresh" aria-label="刷新 GPU 配额"></button>
+          </div>
+          <div id="remaining">读取中…</div>
+          <progress max="1" value="0" id="meter" aria-label="剩余 GPU 时间占比"></progress>
+          <div class="small" id="reset"></div>
+        </section>
+        <div class="user">
+          <span class="avatar">k</span>
+          <div>
+            <strong id="username">Kaggle</strong>
+            <div class="small" id="connection">正在连接</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header>
+        <div>
+          <h1 id="title">训练配置</h1>
+          <span id="subtitle"></span>
+        </div>
+        <div class="actions" id="header-tools"></div>
+      </header>
+      <section id="train">
+        <form id="training-form" aria-labelledby="title">
+          <div class="workspace">
+            <div class="stack">
+              <article>
+                <div class="panel-title">
+                  <h2 data-icon="cube">模型与数据</h2>
+                  <div class="actions">
+                    <button type="button" class="bare link" id="anima-defaults" hidden>填入 Anima v1.0 权重</button>
+                    <span class="soft" id="draft">本地草稿</span>
+                  </div>
+                </div>
+                <div class="fields input-grid">
+                  <fieldset>
+                    <legend>训练引擎</legend>
+                    <div class="segmented">
+                      <label><input type="radio" name="engine" value="anima" checked />Anima</label>
+                      <label><input type="radio" name="engine" value="sdxl" />SDXL</label>
+                    </div>
+                  </fieldset>
+                  <label
+                    >输出名称<input
+                      name="output_name"
+                      maxlength="64"
+                      required
+                      autocomplete="off"
+                      spellcheck="false"
+                  /></label>
+                  <div class="span"><div id="slot-data"></div><div id="data-layout" class="notice section-gap" hidden></div></div>
+                  <div class="span" id="slot-model"></div>
+                  <div id="slot-vae"></div>
+                  <div id="slot-qwen3"></div>
+                </div>
+              </article>
+              <article>
+                <div class="panel-title">
+                  <h2 data-icon="sliders">训练参数</h2>
+                  <button type="button" id="restore" class="bare" data-icon="undo">重置参数</button>
+                </div>
+                <div class="fields parameters">
+                  <label
+                    >分辨率 · 宽
+                    <span class="suffix"
+                      ><input name="resolution" type="number" min="256" max="2048" step="64" required /><small
+                        >px</small
+                      ></span
+                    ></label
+                  >
+                  <label>高度 · 留空同宽<input name="height" type="number" min="256" max="2048" step="64" placeholder="与宽度一致" /></label>
+                  <label
+                    >训练轮数 · Epochs<input name="epochs" type="number" min="1" max="1000" required
+                  /></label>
+                  <label
+                    ><span id="repeat-label">重复次数 · Repeats</span><input name="repeats" type="number" min="1" max="1000" required
+                  /></label>
+                  <label
+                    >单卡批量 · Batch size<input name="batch_size" type="number" min="1" max="32" required
+                  /></label>
+                  <label>网络维度 · Rank<input name="rank" type="number" min="1" max="512" required /></label>
+                  <label
+                    >网络权重 · Alpha<input name="alpha" type="number" min="1" max="512" required
+                  /></label>
+                  <label
+                    >学习率<input
+                      name="learning_rate"
+                      type="number"
+                      min="0.000000000001"
+                      max="1"
+                      step="any"
+                      required
+                  /></label>
+                  <label
+                    >优化器<select name="optimizer"></select></label
+                  >
+                  <label
+                    >学习率调度<select name="scheduler"></select></label
+                  >
+                  <label>随机种子<input name="seed" type="number" min="0" max="4294967295" required /></label>
+                  <div id="adapter"></div>
+                </div>
+                <p class="notice section-gap" id="training-tips" hidden></p>
+              </article>
+              <article id="advanced">
+                <div class="panel-title">
+                  <h2 data-icon="layers">更多训练参数</h2>
+                  <button type="button" id="toggle-groups" class="bare">全部展开</button>
+                </div>
+                <search class="parameter-search">
+                  <input type="search" id="parameter-query" aria-label="搜索训练参数" placeholder="搜索中文名、参数名或说明" />
+                  <span id="parameter-count" class="soft" role="status"></span>
+                </search>
+                <div id="parameter-groups"></div>
+              </article>
+            </div>
+            <div class="stack right">
+              <article class="run">
+                <div class="scene">
+                  <div class="row">
+                    <h2>运行计划</h2>
+                    <span class="cloud" data-icon="lock">私密</span>
+                  </div>
+                  <div class="gpu" data-icon="chip"><span id="gpu-title">Tesla T4 × 2</span></div>
+                  <div class="hardware" id="hardware">Kaggle · 双卡训练</div>
+                </div>
+                <div class="plan">
+                  <dl id="summary"></dl>
+                  <label>训练卡数<select name="num_gpus"><option value="2">双卡 · T4 × 2</option><option value="1">单卡 · T4 × 1</option></select></label>
+                  <label
+                    >环境来源<select name="use_pack">
+                      <option value="true">私有环境 Dataset</option>
+                      <option value="false">在线安装</option>
+                    </select></label
+                  >
+                  <label class="net-check"><input type="checkbox" name="internet" />允许联网</label>
+                  <p class="fine" id="network-hint"></p>
+                  <label
+                    >最长运行时间<span class="suffix"
+                      ><input type="number" min="1" max="720" name="timeout_minutes" required /><small
+                        >分钟</small
+                      ></span
+                    ></label
+                  >
+                  <button type="submit" class="primary submit" data-icon="play">提交训练</button>
+                  <p class="fine" id="hint">确认提交后才会使用 GPU 配额</p>
+                </div>
+              </article>
+              <article class="recent">
+                <div class="panel-title">
+                  <h2>最近任务</h2>
+                  <a class="link" href="#jobs">全部任务 →</a>
+                </div>
+                <div id="latest">正在读取…</div>
+              </article>
+            </div>
+          </div>
+        </form>
+      </section>
+      <section id="resources" hidden></section>
+      <section id="jobs" hidden></section>
+      <section id="tensorboard" aria-labelledby="title" hidden>
+        <div class="metrics-bar">
+          <label for="metrics-job">训练任务</label>
+          <select id="metrics-job" disabled></select>
+          <span id="metrics-state"></span>
+          <strong id="metrics-step"></strong>
+          <select id="metrics-filter" aria-label="显示指标" hidden></select>
+        </div>
+        <p class="muted" id="metrics-info" role="status"></p>
+        <p class="error" id="metrics-error" role="alert" hidden></p>
+        <div id="metrics-plots"></div>
+      </section>
+      <section id="env" hidden></section>
+    </main>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="panel-title">
+        <h1 id="dialog-title"></h1>
+        <form method="dialog"><button class="icon" data-icon="close" aria-label="关闭"></button></form>
+      </div>
+      <div id="dialog-body"></div>
+      <div class="error" id="dialog-error" role="alert" hidden></div>
+      <div class="footer" id="dialog-footer"></div>
+    </dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

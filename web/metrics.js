@@ -1,0 +1,261 @@
+'use strict'
+
+let metricsRef, metricsSession
+
+function showMetrics(job) {
+  metricsRef = job.ref
+  location.hash = 'tensorboard'
+}
+
+function stopMetrics() {
+  clearTimeout(metricsSession?.timer)
+  metricsSession = null
+}
+
+function renderMetrics() {
+  $('#header-tools').innerHTML = '<span class="muted" id="metrics-time"></span>' +
+    btn('metrics-log', '查看日志', 'code') + btn('metrics-refresh', '刷新曲线', 'refresh')
+  $('#metrics-job').onchange = (e) => {
+    metricsRef = e.target.value
+    syncMetricJobs()
+  }
+  syncMetricJobs()
+}
+
+// Background job status refreshes must not reset the active chart or its cursor.
+function syncMetricJobs() {
+  const jobs = historyItems.filter(j => !j.rejected)
+  const job = jobs.find(j => j.ref === metricsRef) || jobs.find(j => j.state === 'RUNNING') || jobs[0]
+  const picker = $('#metrics-job')
+  picker.disabled = !job
+  const options = jobs.map(j => {
+    const label = [dateText(j.created), j.name, states[j.state] || j.state].filter(Boolean).join(' · ')
+    return `<option value="${esc(j.ref)}">${esc(label)}</option>`
+  }).join('')
+  if (picker.innerHTML !== options) picker.innerHTML = options
+  if (job) picker.value = job.ref
+  if (job && metricsSession?.ref === job.ref) return
+  stopMetrics()
+  $('#metrics-plots').replaceChildren()
+  $('#metrics-step').textContent = ''
+  $('#metrics-time').textContent = ''
+  $('#metrics-error').hidden = true
+  $('#metrics-filter').hidden = true
+  $('#metrics-filter').replaceChildren()
+  $('#metrics-state').innerHTML = job ? tag(job.state) : ''
+  $('#metrics-log').disabled = !job
+  const refresh = $('#metrics-refresh')
+  refresh.disabled = false
+  if (!job) {
+    $('#metrics-info').textContent = jobError || (loadingHistory || jobError === undefined ? '正在读取任务…' : '暂无训练任务')
+    refresh.onclick = () => refreshJobs(true)
+    return
+  }
+  metricsRef = job.ref
+  $('#metrics-log').onclick = () => viewLog(job)
+  monitorMetrics(job)
+}
+
+const metricGroup = name => /loss/i.test(name) ? 0 : /^(lr|learning_rate)/i.test(name) ? 1 : 2
+const metricAxis = name => name.endsWith('/epoch_average') ? 'Epoch' : 'Step'
+
+function monitorMetrics(job) {
+  const plots = $('#metrics-plots'), filter = $('#metrics-filter'), refresh = $('#metrics-refresh')
+  const info = $('#metrics-info'), warning = $('#metrics-error'), stamp = $('#metrics-time')
+  const session = { ref: job.ref }
+  metricsSession = session
+  const active = () => metricsSession === session
+  const running = () => ongoing(state) || state === 'UNKNOWN'
+  let state = job.state, available = []
+  const cards = new Map()
+  const order = ['loss/current', 'loss/average', 'loss/epoch_average', 'lr/unet']
+  const priority = name => order.includes(name) ? order.indexOf(name) : order.length
+  const groups = ['Loss', 'Learning rate', '其他指标'].map((title) => {
+    const group = document.createElement('section')
+    group.hidden = true
+    group.innerHTML = `<h2>${title}</h2><div class="metric-grid"></div>`
+    group.setAttribute('aria-label', title)
+    plots.append(group)
+    return group
+  })
+  function selectMetric() {
+    for (const [name, card] of cards) card.hidden = !!filter.value && filter.value !== name
+    for (const group of groups) group.hidden = !group.querySelector('figure:not([hidden])')
+    plots.classList.toggle('metrics-single', !!filter.value)
+  }
+  filter.onchange = selectMetric
+  info.textContent = '正在读取训练指标…'
+
+  function update(series) {
+    const entries = Object.entries(series || {})
+      .map(([name, points]) => [name, points.filter(([s, v]) => Number.isFinite(s) && Number.isFinite(v))])
+      .filter(([, points]) => points.length)
+      .sort(([a], [b]) => metricGroup(a) - metricGroup(b) || priority(a) - priority(b) || a.localeCompare(b))
+    const names = entries.map(([name]) => name)
+    const changed = names.length !== available.length || names.some((n, i) => n !== available[i])
+    if (changed) {
+      for (const [name, card] of cards) {
+        if (!names.includes(name)) {
+          card.remove()
+          cards.delete(name)
+        }
+      }
+      const selected = filter.value
+      filter.replaceChildren(new Option(`全部指标（${names.length}）`, ''), ...names.map(n => new Option(n, n)))
+      if (names.includes(selected)) filter.value = selected
+      available = names
+    }
+    let latest = null
+    for (const [name, points] of entries) {
+      points.sort((a, b) => a[0] - b[0])
+      if (metricAxis(name) === 'Step') latest = Math.max(latest ?? 0, points.at(-1)[0])
+      if (!cards.has(name)) {
+        const group = metricGroup(name)
+        const card = metricChart(name, group)
+        const next = names.slice(names.indexOf(name) + 1).find(n => metricGroup(n) === group && cards.has(n))
+        $('.metric-grid', groups[group]).insertBefore(card, cards.get(next) || null)
+        cards.set(name, card)
+      }
+      cards.get(name).draw(points)
+    }
+    if (changed) selectMetric()
+    filter.hidden = !entries.length
+    $('#metrics-step').textContent = latest === null ? '' : 'Step ' + latest
+    if (entries.length) {
+      info.textContent = ''
+    } else if (job.cfg?.advanced?.log_with === 'wandb') {
+      info.textContent = '此任务只记录 W&B 日志。下次训练请启用 TensorBoard 日志以查看曲线。'
+    } else if (running()) {
+      info.textContent = '等待训练器输出首个 TensorBoard 标量。排队、环境准备和缓存阶段暂时没有曲线。'
+    } else {
+      info.textContent = '未收到 TensorBoard 标量。请查看任务日志，确认训练是否启动，以及任务是否启用了 TensorBoard 指标输出。'
+    }
+  }
+
+  async function load() {
+    if (!active() || refresh.disabled) return
+    clearTimeout(session.timer)
+    refresh.disabled = true
+    try {
+      const result = await api('metrics?ref=' + encodeURIComponent(job.ref))
+      if (!active()) return
+      state = result.state || state
+      $('#metrics-state').innerHTML = tag(state)
+      update(result.series)
+      warning.hidden = true
+      stamp.textContent = new Date().toLocaleTimeString('zh-CN') + ' 更新' + (running() ? ' · 每 6 秒刷新' : '')
+    } catch (e) {
+      if (!active()) return
+      if (!cards.size) info.textContent = ''
+      warning.textContent = '读取曲线失败，' + e.message + (running() ? '。6 秒后自动重试。' : '')
+      warning.hidden = false
+    } finally {
+      if (active()) {
+        refresh.disabled = false
+        if (running()) session.timer = setTimeout(load, 6000)
+      }
+    }
+  }
+  refresh.onclick = load
+  load()
+}
+
+// Keep each chart and keyboard cursor in place while the job emits new points.
+function metricChart(name, group) {
+  const axis = metricAxis(name)
+  const card = document.createElement('figure')
+  card.className = ['metric-loss', 'metric-lr', 'metric-other'][group]
+  card.innerHTML = `<figcaption>${esc(name)}</figcaption>
+    <div class="metric-reading"><strong></strong><span></span></div>
+    <div class="metric-plane">
+      <div class="metric-y" aria-hidden="true"></div>
+      <div>
+        <div class="metric-graph" role="slider" tabindex="0" aria-label="${esc(name)} 数据点" aria-valuemin="0">
+          <svg aria-hidden="true" viewBox="0 0 1000 240" preserveAspectRatio="none"><polyline/></svg>
+          <div class="metric-cursor"></div>
+        </div>
+        <div class="metric-x" aria-hidden="true"></div>
+      </div>
+    </div>
+    <details><summary>查看数据</summary>
+      <div class="metric-table"><table aria-label="${esc(name)} 数据">
+        <thead><tr><th scope="col">${axis}</th><th scope="col">值</th></tr></thead><tbody></tbody>
+      </table></div>
+    </details>`
+  const graph = $('.metric-graph', card), line = $('polyline', card), cursor = $('.metric-cursor', card)
+  const details = $('details', card), table = $('tbody', card)
+  const fmt = (v, digits = 6) => Number(v.toPrecision(digits)).toString()
+  let data, first, last, low, high, index, tracking = false
+  const x = (step) => last === first ? 0.5 : (step - first) / (last - first)
+  const y = (value) => high === low ? 0.5 : (high - value) / (high - low)
+
+  function read(i) {
+    index = i
+    const [step, value] = data[i]
+    $('.metric-reading strong', card).textContent = fmt(value)
+    $('.metric-reading span', card).textContent = (i === data.length - 1 ? '最新 · ' : '') + axis + ' ' + step
+    cursor.style.left = 100 * x(step) + '%'
+    cursor.style.setProperty('--point', 100 * y(value) + '%')
+    graph.setAttribute('aria-valuenow', i)
+    graph.setAttribute('aria-valuetext', `${axis} ${step}，值 ${value}`)
+  }
+
+  function inspect(event) {
+    const box = graph.getBoundingClientRect()
+    const step = first + (last - first) * (event.clientX - box.left) / box.width
+    let a = 0, b = data.length - 1
+    while (a < b) {
+      const mid = (a + b) >> 1
+      if (data[mid][0] < step) a = mid + 1
+      else b = mid
+    }
+    tracking = true
+    read(a > 0 && step - data[a - 1][0] < data[a][0] - step ? a - 1 : a)
+  }
+  graph.onpointerdown = graph.onpointermove = inspect
+  function follow() {
+    tracking = false
+    read(data.length - 1)
+  }
+  graph.onpointerleave = (e) => { if (e.pointerType === 'mouse') follow() }
+  graph.onblur = follow
+  graph.onkeydown = (e) => {
+    const target = { ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1,
+      ArrowUp: index + 1, Home: 0, End: data.length - 1 }[e.key]
+    if (typeof target !== 'number') return
+    e.preventDefault()
+    tracking = e.key !== 'End'
+    read(Math.max(0, Math.min(target, data.length - 1)))
+  }
+
+  function showTable() {
+    table.innerHTML = details.open
+      ? data.map(([s, v]) => `<tr><td>${s}</td><td>${v}</td></tr>`).join('')
+      : ''
+  }
+  details.ontoggle = showTable
+  card.draw = (points) => {
+    data = points
+    first = points[0][0]
+    last = points.at(-1)[0]
+    low = high = points[0][1]
+    for (const [, value] of points) {
+      low = Math.min(low, value)
+      high = Math.max(high, value)
+    }
+    line.setAttribute('points', points.map(([s, v]) => `${(1000 * x(s)).toFixed(2)},${(240 * y(v)).toFixed(2)}`).join(' '))
+    const labels = (selector, values) => {
+      const row = $(selector, card)
+      row.classList.toggle('metric-flat', values.length === 1)
+      row.innerHTML = values.map(v => `<span>${v}</span>`).join('')
+    }
+    labels('.metric-y', high === low ? [fmt(high, 4)] :
+      Array.from({length: 5}, (_, i) => fmt(high - (high - low) * i / 4, 4)))
+    labels('.metric-x', first === last ? [first] : last - first < 4 ? [first, last] :
+      Array.from({length: 5}, (_, i) => Math.round(first + (last - first) * i / 4)))
+    graph.setAttribute('aria-valuemax', data.length - 1)
+    read(tracking ? Math.min(index, data.length - 1) : data.length - 1)
+    if (details.open) showTable()
+  }
+  return card
+}

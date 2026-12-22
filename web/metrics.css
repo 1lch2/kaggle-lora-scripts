@@ -1,0 +1,202 @@
+main:has(#tensorboard:not([hidden])) header,
+#tensorboard {
+  max-width: 1680px;
+}
+main:has(#tensorboard:not([hidden])) header {
+  min-height: 0;
+  padding-block: 18px 14px;
+}
+#tensorboard,
+#metrics-time {
+  font-variant-numeric: tabular-nums;
+}
+#metrics-time {
+  margin-right: 6px;
+  font-size: 13px;
+}
+.metrics-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.metrics-bar select {
+  margin: 0;
+  width: auto;
+  text-overflow: ellipsis;
+}
+#metrics-job {
+  flex: 1 1 260px;
+  max-width: 480px;
+}
+#metrics-filter {
+  margin-left: auto;
+  max-width: 220px;
+}
+#metrics-info:not(:empty),
+#metrics-error {
+  margin: 20px 0;
+}
+#metrics-plots h2 {
+  margin: 14px 0 8px;
+}
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 268px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+#metrics-plots figure {
+  margin: 0;
+  padding: 12px 16px 8px;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: white;
+  --curve: var(--accent);
+}
+#metrics-plots .metric-lr {
+  --curve: #08726a;
+}
+#metrics-plots .metric-other {
+  --curve: #99531f;
+}
+#metrics-plots figcaption {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+}
+.metric-reading,
+.metric-x,
+.metric-y {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+.metric-reading {
+  margin: 1px 0 14px;
+  gap: 3px 8px;
+  flex-wrap: wrap;
+}
+.metric-reading strong {
+  font-size: 21px;
+  color: var(--curve);
+}
+.metric-plane {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  padding-right: 5px;
+}
+.metric-y {
+  flex-direction: column;
+  align-items: flex-end;
+  margin: -9px 0 14px;
+  white-space: nowrap;
+}
+.metric-x {
+  margin-top: 5px;
+}
+.metric-flat {
+  justify-content: center;
+}
+.metric-graph {
+  height: clamp(132px, min(50vh - 242px, 22vw - 82px), 300px);
+  background:
+    repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 25%),
+    repeating-linear-gradient(to right, #f0f1f6 0 1px, transparent 1px 25%);
+  box-shadow: inset 0 -1px var(--line);
+  position: relative;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.metrics-single .metric-graph {
+  height: clamp(240px, 52vh, 560px);
+}
+.metric-graph svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  stroke: var(--curve);
+  overflow: visible;
+}
+.metric-graph polyline {
+  vector-effect: non-scaling-stroke;
+}
+.metric-cursor {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px dashed #939bb1;
+}
+.metric-cursor::after {
+  content: '';
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  top: var(--point);
+  transform: translate(-55%, -50%);
+  background: var(--curve);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px white;
+}
+#metrics-plots summary {
+  color: var(--accent);
+  font-size: 13px;
+  padding: 6px 0 0;
+  cursor: pointer;
+}
+.metric-table {
+  max-height: 200px;
+  overflow: auto;
+}
+.metric-table table {
+  width: 100%;
+  text-align: right;
+  font-size: 12px;
+  border-collapse: collapse;
+}
+.metric-table th {
+  position: sticky;
+  top: 0;
+  background: var(--lav);
+}
+.metric-table :is(td, th) {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1160px) {
+  .metric-grid {
+    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  }
+  #metrics-plots figure {
+    padding-inline: 12px;
+  }
+  .metric-x,
+  .metric-y {
+    font-size: 11px;
+  }
+}
+@media (max-width: 960px) {
+  #metrics-job {
+    flex-basis: calc(100% - 84px);
+    max-width: none;
+  }
+  #metrics-time {
+    font-size: 12px;
+  }
+  .metric-graph {
+    height: 185px;
+  }
+}
+@media (max-width: 560px) {
+  #metrics-time {
+    flex-basis: 100%;
+  }
+  #metrics-filter {
+    max-width: 46%;
+  }
+}

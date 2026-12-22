@@ -1,0 +1,339 @@
+'use strict'
+let sourceList, sourcePromise
+const scans = {}
+function remembered() {
+  return JSON.parse(localStorage.getItem(draftKey + '.sources') || '{}')
+}
+function remember(ref, kind) {
+  const saved = remembered()
+  saved[ref] = Array.from(new Set([...(saved[ref] || []), kind]))
+  localStorage.setItem(draftKey + '.sources', JSON.stringify(saved))
+}
+async function loadSources(refresh = false) {
+  if (!sourcePromise && (!sourceList || refresh)) {
+    sourcePromise = api('sources')
+      .then((list) => (sourceList = list.filter(item => !/\/lora-next-runtime-[a-f0-9]{12}$/.test(item.ref))))
+      .finally(() => (sourcePromise = null))
+  }
+  return sourcePromise || sourceList
+}
+function sourceRows(items, kind) {
+  const extras = remembered()
+  const merged = [...items]
+  for (const [ref, kinds] of Object.entries(extras)) {
+    if (!merged.some((item) => item.ref === ref) && kinds.includes(kind))
+      merged.push({ ref, title: ref, external: true })
+  }
+  return merged.sort(
+    (a, b) => Number(!!extras[b.ref]?.includes(kind)) - Number(!!extras[a.ref]?.includes(kind)),
+  )
+}
+function drawSources(container, items, select, kind) {
+  if (!items.length) {
+    container.innerHTML = `<div class="empty">${icon('cloud')}<strong>还没有 Kaggle Dataset</strong><span>输入已有资源标识，或从本机上传${kind === 'data' ? '图文对' : '模型权重'}。</span></div>`
+    return
+  }
+  container.innerHTML = items
+    .map(
+      (item) => `<button type="button" class="pick">${icon('folder')}<span>${esc(item.title)}
+    <small class="muted">${esc(item.ref)} · ${item.external ? '已引用' : (item.private ? '私有' : '公开') + ' · ' + bytes(item.bytes)}</small></span>${icon('right')}</button>`,
+    )
+    .join('')
+  $$('.pick', container).forEach(
+    (el, i) => (el.onclick = () => busy(el, () => select(items[i].ref), '读取文件…')),
+  )
+}
+function cleanRef(value) {
+  const match = value
+    .trim()
+    .match(/^(?:https:\/\/(?:www\.)?kaggle\.com\/datasets\/)?([\w-]+\/[\w-]+)\/?(?:[?#].*)?$/)
+  if (!match) throw Error('请输入 owner/slug 或 Kaggle Dataset 链接')
+  return match[1]
+}
+function referenceInput() {
+  return `<div class="path-row"><label>引用 Kaggle Dataset<input id="reference" placeholder="owner/slug 或 Dataset 链接" spellcheck="false"></label>${btn('read-ref', '读取文件', 'folder')}</div>`
+}
+async function trainingInputs(ref) {
+  const ext = parameterValues.caption_extension || '.txt'
+  return api('training-inputs?ref=' + encodeURIComponent(ref) + '&ext=' + encodeURIComponent(ext) +
+    '&json=' + (parameterValues.prefer_json_caption ? '1' : '0'))
+}
+async function fillRemote(key, host, refresh = false, onFiles = pickFiles) {
+  const kind = key === 'data' ? 'data' : 'model'
+  const target = $('.choices', host)
+  const select = async (ref) => {
+    const {files, choices} = key === 'data' && onFiles === pickFiles
+      ? await trainingInputs(ref)
+      : {files: await api('files?ref=' + encodeURIComponent(ref))}
+    if (host.isConnected && (dialog.contains(host) ? dialog.open : !$('#resources').hidden))
+      onFiles(key, ref, files, choices)
+  }
+  const field = $('#reference', host)
+  const read = $('#read-ref', host)
+  read.onclick = () => busy(read, () => select(cleanRef(field.value)), '读取中…')
+  field.onkeydown = (e) => {
+    if (e.key === 'Enter') read.click()
+  }
+  const update = async (force) => {
+    target.innerHTML = '<p class="muted">正在读取云端资源…</p>'
+    try {
+      const rows = sourceRows(await loadSources(force), kind)
+      drawSources(target, rows, select, kind)
+    } catch (e) {
+      target.innerHTML = `<p class="notice">${esc(e.message)}</p>`
+    }
+  }
+  const reload = $('.reload', host)
+  reload.onclick = () => busy(reload, () => update(true))
+  await update(refresh)
+}
+function remotePanel() {
+  return `<div class="block remote">${referenceInput()}
+    <div class="row"><h3>我的 Dataset 与引用</h3><button class="bare reload">${icon('refresh')} 刷新</button></div>
+    <div class="choices"></div></div>`
+}
+function openPicker(key) {
+  const kind = key === 'data' ? 'data' : 'model'
+  modal('选择' + slots[key], remotePanel(), btn('local', '从本机上传', 'upload') + cancel)
+  $('#local').onclick = () => {
+    dialog.close()
+    location.hash = kind
+    if (page === kind) $('#local-path')?.focus()
+  }
+  const host = $('.remote', body)
+  const ref = slotRef(key)
+  if (ref) $('#reference', host).value = ref
+  fillRemote(key, host)
+}
+
+function pickExtraInput(input, field) {
+  const key = field.key
+  const kind = key === 'reg_data_dir' ? 'data' : 'model'
+  modal('选择' + field.label, remotePanel(), cancel)
+  const host = $('.remote', body)
+  const current = input.value.split('/').slice(0, 2)
+  if (current.length === 2) $('#reference', host).value = current.join('/')
+  fillRemote(kind, host, false, (_, ref, files) => {
+    let paths = files.map(f => f.path)
+    if (kind === 'data') paths = dataChoices(files).map(f => f.path)
+    else if (['resume', 't5_tokenizer_path'].includes(key))
+      paths = [...new Set(paths.map(p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '.'))]
+    else paths = paths.filter(p => key === 'prompt_file' ? /\.txt$/i.test(p) : /\.(safetensors|pt|ckpt)$/i.test(p))
+    const list = paths.map(p => `<button type="button" class="pick">${icon('file')}<span>${esc(p === '.' ? '根目录' : p)}</span></button>`).join('')
+    modal('选择' + field.label, `<p class="muted">${esc(ref)}</p><div class="choices">${list || '没有匹配的文件或目录'}</div>`,
+      btn('back-extra', '返回') + cancel)
+    $('#back-extra').onclick = () => pickExtraInput(input, field)
+    $$('.pick', body).forEach((el, i) => {
+      el.onclick = () => {
+        const path = paths[i] === '.' ? ref : ref + '/' + paths[i]
+        input.value = key === 'base_weights' && input.value.trim() ? input.value.trim() + '\n' + path : path
+        input.dispatchEvent(new Event('input', {bubbles: true}))
+        dialog.close()
+        input.focus()
+      }
+    })
+  })
+}
+function dataChoices(files) {
+  const byPath = new Set(files.map((f) => f.path)),
+    dirs = new Map()
+  for (const { path, bytes } of files) {
+    if (!/\.(jpg|jpeg|png|webp|bmp)$/i.test(path)) continue
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
+    if (!dirs.has(dir)) dirs.set(dir, { path: dir, count: 0, missing: 0, bytes: 0 })
+    const d = dirs.get(dir)
+    d.count++
+    d.bytes += bytes
+    const ext = parameterValues.caption_extension || '.txt'
+    if (!byPath.has(path.replace(/\.[^.]+$/, ext)) &&
+        !(parameterValues.prefer_json_caption && byPath.has(path.replace(/\.[^.]+$/, '.json')))) d.missing++
+  }
+  return [...dirs.values()]
+}
+function pickFiles(key, ref, files, choices, manual = false) {
+  const data = key === 'data'
+  const items = data ? choices : files.filter((f) => /\.safetensors$/i.test(f.path))
+  if (key === 'qwen3') {
+    for (const { path } of files.filter((f) => /(^|\/)config\.json$/.test(f.path))) {
+      const prefix = path.slice(0, -11)
+      if (items.some((f) => f.path.startsWith(prefix) && !f.path.slice(prefix.length).includes('/')))
+        items.push({ path: prefix.slice(0, -1) || '.', dir: true })
+    }
+  }
+  const isPage = !dialog.open
+  const choose = (field, item) => {
+    remember(ref, data ? 'data' : 'model')
+    setAsset(field, ref, item.path, item)
+    dialog.close()
+    if (page !== 'train') location.hash = 'train'
+    toast(slots[field] + '已选择')
+  }
+  if (data && !manual) {
+    const groups = items.filter(i => i.groups)
+    const archives = items.filter(i => i.archive)
+    const dirs = items.filter(i => !i.groups && !i.archive)
+    if (groups.length === 1 && groups[0].groups.length === dirs.length && !archives.length && !groups[0].missing)
+      return choose(key, groups[0])
+    if (archives.length === 1 && !dirs.length) return choose(key, archives[0])
+  }
+  const selectField =
+    isPage && !data
+      ? `<label>用途<select id="model-kind">
+    <option value="model">底模</option><option value="vae">VAE</option>
+    ${cfg.engine === 'anima' ? '<option value="qwen3">Qwen3 文本编码器</option>' : ''}</select></label>`
+      : ''
+  modal(
+    data ? '选择整组、ZIP 或单个目录' : '选择模型权重',
+    `<div class="block"><div class="muted">${esc(ref)} · 共 ${files.length} 个文件</div>
+    ${selectField}
+    ${items.length > 6 ? '<label>搜索<input type="search" id="filter" placeholder="输入文件名或路径"></label>' : ''}
+    <div class="choices">${
+      items.length
+        ? items
+            .map((item) => {
+              const desc = data
+                ? item.archive ? 'ZIP · 训练时解压并读取各目录的重复次数'
+                : `${item.groups ? '整组 · ' + item.groups.length + ' 个目录 · ' : ''}${item.count} 张图片 · ${item.missing ? '缺少 ' + item.missing + ' 份标签' : '标签齐全'}`
+                : item.dir
+                  ? '文本模型目录'
+                  : bytes(item.bytes)
+              return `<button class="pick" ${item.missing ? 'disabled' : ''}>${icon(data || item.dir ? 'folder' : 'file')}<span>${esc(item.path === '.' ? '根目录' : item.path)}<small class="muted">${desc}</small></span>${icon('right')}</button>`
+            })
+            .join('')
+        : `<p class="notice">没有找到${data ? '包含图片的目录' : '可用的 .safetensors 权重'}。若刚上传，请等待 Kaggle 处理完成后刷新。</p>`
+    }</div>
+    ${data ? '<p class="muted">整组使用子目录名称中的重复次数，单个目录使用表单的重复次数。</p>' : ''}
+    <details><summary>查看文件清单</summary><pre class="log section-gap" aria-label="Dataset 文件清单" tabindex="0">${esc(files.map((f) => f.path + '  ' + bytes(f.bytes)).join('\n'))}</pre></details></div>`,
+    btn('back-source', '返回') + outLink('https://www.kaggle.com/datasets/' + ref),
+    true,
+  )
+  $('#back-source').onclick = () => (isPage ? dialog.close() : openPicker(key))
+  const rows = $$('.pick', body)
+  rows.forEach((el, i) => (el.onclick = () => choose($('#model-kind')?.value || key, items[i])))
+  if ($('#filter'))
+    $('#filter').oninput = (e) =>
+      rows.forEach(
+        (el, i) => (el.hidden = !items[i].path.toLowerCase().includes(e.target.value.toLowerCase())),
+      )
+}
+function libraryPage(kind) {
+  const data = kind === 'data'
+  $('#header-tools').innerHTML = btn('return-train', '返回训练配置', 'sliders')
+  $('#return-train').onclick = () => (location.hash = 'train')
+  $('#resources').innerHTML = `<div class="stack">
+    <div class="resource-grid"><article class="block"><h2 data-icon>${icon('folder')}本地${titles[kind]}</h2>
+    <label>本机路径<input id="local-path" placeholder="${data ? '粘贴训练集文件夹或 ZIP 路径' : '粘贴文件夹或 .safetensors 文件路径'}"></label>
+    <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', '扫描预览', 'images', 'primary')}</div>
+    <p class="muted">${data ? 'ZIP 保留 2_medium、3_high 等重复次数子目录。普通文件夹仍合并到根目录。只选择有同名 UTF-8 标签的图片。' : '扫描 .safetensors 权重，支持同时选择底模、VAE 和文本编码器。'} 扫描只读取本地文件。</p>
+    </article><article>${remotePanel()}</article></div><div id="scanned"></div></div>`
+  const input = $('#local-path')
+  input.value = scans[kind]?.path || ''
+  for (const mode of ['dir', 'file']) {
+    action(
+      '#' + mode,
+      async () => {
+        const result = await api('browse', { mode, kind })
+        if (result.path) {
+          input.value = result.path
+          input.focus()
+        }
+      },
+      '等待选择…',
+    )
+  }
+  action(
+    '#scan',
+    async () => {
+      const path = input.value.trim()
+      if (!path) throw Error('请先选择本地路径')
+      const result = await api('scan', { path, kind })
+      scans[kind] = { ...result, path }
+      if (page === kind) renderScan(kind)
+    },
+    '正在扫描…',
+  )
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') $('#scan').click()
+  }
+  if (scans[kind]) renderScan(kind)
+  fillRemote(kind, $('.remote', $('#resources')), true)
+}
+function renderScan(kind) {
+  const scan = scans[kind],
+    data = kind === 'data'
+  const date = new Date().toISOString().slice(0, 10).replaceAll('-', '')
+  const suggested = `lora-${kind}-${date}-${scan.token
+    .slice(0, 4)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, 'x')}`
+  $('#scanned').innerHTML = `<article class="block">
+    <div class="row"><h2>扫描结果 · ${scan.count} ${data ? '组图文' : '个权重'}</h2><span class="muted">${bytes(scan.bytes)}</span></div>
+    <p class="muted">${esc(scan.path)}</p>
+    ${scan.warnings.length ? `<details><summary>查看 ${scan.warnings.length} 条扫描提示</summary><pre class="log section-gap" tabindex="0" aria-label="扫描提示">${esc(scan.warnings.join('\n'))}</pre></details>` : ''}
+    ${
+      scan.count
+        ? `<div class="row"><label class="check"><input type="checkbox" id="all" checked>全选</label><span id="checked"></span></div>
+    <div id="review" class="${data ? 'preview-grid' : 'choices'}">
+    ${scan.files
+      .map(
+        (f, i) => `<label class="${data ? '' : 'check line'}">
+      ${data ? `<img src="/api/thumbnail?token=${scan.token}&amp;path=${encodeURIComponent(f.path)}" loading="lazy" width="180" height="133" alt="${esc(f.name)}">` : ''}
+      <span class="check"><input type="checkbox" value="${i}" checked>${esc(f.path)}</span>
+      <span class="muted">${data ? esc(f.caption) : bytes(f.bytes)}</span>
+      ${f.path !== f.name ? `<span class="muted">上传为 ${esc(f.name)}</span>` : ''}
+    </label>`,
+      )
+      .join('')}</div>
+    <div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
+    <label>标识 · slug<input id="dataset-slug" maxlength="50" value="${suggested}"></label></div>
+    <div class="row line"><span class="muted">只新建私有 Dataset。${scan.archive ? '选中的图文将重新打包为 ZIP，保留原目录结构。' : '保留本地原件，上传时合并至根目录。'}</span>${btn('upload', '上传选中项', 'upload', 'primary')}</div>`
+        : ''
+    }
+  </article>`
+  if (!scan.count) return
+  const checkboxes = $$('#review input'),
+    all = $('#all')
+  const selected = () => checkboxes.filter((c) => c.checked).map((c) => scan.files[c.value])
+  function selection() {
+    const files = selected()
+    all.checked = files.length === scan.count
+    all.indeterminate = !all.checked && files.length > 0
+    $('#checked').textContent =
+      `已选 ${files.length} / ${scan.count} · ${bytes(files.reduce((n, f) => n + f.bytes, 0))}`
+    $('#upload').disabled = !files.length
+  }
+  all.onchange = () => {
+    checkboxes.forEach((c) => (c.checked = all.checked))
+    selection()
+  }
+  $('#review').onchange = selection
+  selection()
+  $('#upload').onclick = () => {
+    const slug = $('#dataset-slug').value.trim(),
+      title = $('#dataset-title').value.trim()
+    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug) || slug.length < 6 || title.length < 6)
+      return toast('标题和标识至少 6 个字符，标识使用小写字母、数字和单词间短横线')
+    const files = selected()
+    confirmAction(
+      '上传到 Kaggle',
+      `<div class="block"><dl>${pairs({ '新建私有 Dataset': account + '/' + slug, 标题: title, 上传内容: files.length + (data ? ' 对图片和标签' : ' 个权重文件'), 大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
+      <p class="notice">${scan.archive ? '仅发送选中图文重新生成的 ZIP，包含原相对目录名。' : '选中的文件会发送到 Kaggle。'}请确认你有权上传这些内容，传输完成前请保持本地服务运行。</p></div>`,
+      '确认私密上传',
+      async () => {
+        const result = await api('upload', {
+          token: scan.token,
+          slug,
+          title,
+          paths: files.map((f) => f.path),
+          confirm: 'private',
+        })
+        remember(result.ref, kind)
+        delete scans[kind]
+        sourceList = null
+        dialog.close()
+        if (page === kind) libraryPage(kind)
+        toast('已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')
+      },
+    )
+  }
+}

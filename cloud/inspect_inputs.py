@@ -1,0 +1,71 @@
+from datetime import datetime, timezone
+import hashlib, json, os, re, shutil, subprocess, sys, urllib.request, zipfile
+
+INPUT = Path("/kaggle/input")
+WORK = Path("/kaggle/working")
+ENTRIES = {"anima": "scripts/dev/anima_train_network.py", "sdxl": "vendor/sd-scripts/sdxl_train_network.py"}
+
+
+def images_in(folder):
+    return [p for p in Path(folder).iterdir() if p.is_file()
+            and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}]
+
+
+def unpack_training_zip(path):
+    import tempfile
+    with zipfile.ZipFile(path) as archive:
+        files = zip_entries(archive)
+        ext = PLAN["subset"]["caption_extension"]
+        folders = image_folders(files, ext, PLAN["json_labels"])
+        if not folders or any(d["missing"] for d in folders):
+            raise ValueError("ZIP 中没有图片，或部分图片缺少同名标签")
+        groups = [dict(name=d["path"], count=d["count"],
+                       repeats=repeat_prefix(Path(d["path"]).name) or REPEATS) for d in folders]
+        selected = set()
+        for name in files:
+            photo = PurePosixPath(name)
+            if photo.suffix.lower() not in IMAGE_TYPES:
+                continue
+            selected.add(name)
+            label = str(photo.with_suffix(".json"))
+            selected.add(label if PLAN["json_labels"] and label in files else str(photo.with_suffix(ext)))
+        root = Path(tempfile.mkdtemp(prefix="lora-zip-"))
+        if sum(files[p].file_size for p in selected) > shutil.disk_usage(root).free:
+            raise ValueError("临时磁盘空间不足，无法解压训练集")
+        for name in sorted(selected):
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(files[name]) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+        return root, groups
+
+
+def check_inputs():
+    for key, path in PATHS.items():
+        if not Path(path).exists():
+            raise ValueError(f"未找到 {key} 对应文件或目录")
+    if PLAN.get("archive") and Path(PATHS["IMAGE_DIR"]).is_file():
+        root, PLAN["groups"] = unpack_training_zip(PATHS["IMAGE_DIR"])
+        PATHS["IMAGE_DIR"] = str(root)
+    groups = PLAN.get("groups") or [dict(name=".", repeats=REPEATS)]
+    ext = PLAN["subset"]["caption_extension"]
+    count = samples = 0
+    for group in groups:
+        folder = Path(PATHS["IMAGE_DIR"]) / group["name"]
+        photos = images_in(folder)
+        if not photos or len(photos) != group.get("count", len(photos)):
+            raise ValueError(f"请检查目录中的图片数量 {folder}")
+        missing = [p.name for p in photos if not p.with_suffix(ext).is_file()
+                   and not (PLAN["json_labels"] and p.with_suffix(".json").is_file())]
+        if missing:
+            raise ValueError(f"{folder} 有 {len(missing)} 张图片缺少标签，例如 {missing[:3]}")
+        count += len(photos)
+        samples += len(photos) * group["repeats"]
+        print(f"{group['name']} · {len(photos)} 张 × {group['repeats']}")
+    batch = NUM_GPUS * BATCH_SIZE * SETTINGS.get("gradient_accumulation_steps", 1)
+    total = samples * (2 if "reg_data_dir" in PATHS else 1)
+    print(f"{count} 张图，每轮 {samples} 个训练样本，单卡 batch size = {BATCH_SIZE}，有效批量 {batch}，"
+          f"每轮约 {-(-total // batch)} 步（实际受分桶影响）")
+
+
+check_inputs()

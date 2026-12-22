@@ -1,0 +1,477 @@
+"""Create private, versioned Kaggle jobs from the checked-in notebook template."""
+from collections import deque
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+from threading import Lock, Thread
+
+import nbformat
+import training
+from cloud.config_files import render_files
+from cloud.data_layout import repeat_prefix, training_choices
+from requests import HTTPError
+
+
+ROOT = Path(__file__).resolve().parent
+TEMPLATE = ROOT / "notebook"
+JOBS = ROOT / ".local/jobs"
+OUTPUT = ROOT / "output"
+FINAL = {"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"}
+_submitting = Lock()
+_saving = Lock()
+
+
+def defaults():
+    return dict(engine="anima", model_ref="", model="", vae_ref="", vae="",
+                qwen3_ref="", qwen3="", data_ref="", image_dir=".", output_name="my_lora",
+                resolution=768, repeats=1, epochs=5, rank=16, alpha=16, learning_rate=1e-4,
+                batch_size=1, optimizer="AdamW", scheduler="constant", seed=42,
+                use_pack=False, timeout_minutes=120, num_gpus=2, height=0, internet=False, advanced={},
+                data_groups=[], data_zip=False)
+
+
+def normalize(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError("训练配置必须为对象")
+    base = defaults()
+    if cfg.keys() - base.keys():
+        raise ValueError("未识别的训练参数：" + ", ".join(sorted(cfg.keys() - base.keys())))
+    c = base | cfg
+    for key, value in base.items():
+        if isinstance(value, str):
+            if not isinstance(c[key], str) or any(not ch.isprintable() for ch in c[key]):
+                raise ValueError(f"{key} 需要可打印文本")
+            c[key] = c[key].strip()
+    if c["engine"] not in training.SCHEMAS:
+        raise ValueError("不支持的训练引擎")
+    if type(c["use_pack"]) is not bool or type(c["internet"]) is not bool:
+        raise ValueError("环境来源和网络选项必须是布尔值")
+    if not re.fullmatch(r"[\w-]{1,64}", c["output_name"]):
+        raise ValueError("输出名限 1–64 个字母、数字、汉字、短横线或下划线")
+    bounds = {"resolution": (256, 2048), "repeats": (1, 1000), "epochs": (1, 1000),
+              "rank": (1, 512), "alpha": (1, 512), "batch_size": (1, 32),
+              "num_gpus": (1, 2), "height": (0, 2048), "timeout_minutes": (1, 720), "seed": (0, 2**32 - 1)}
+    for key, (lo, hi) in bounds.items():
+        if type(c[key]) is not int or not lo <= c[key] <= hi:
+            raise ValueError(f"{key} 需要 {lo}–{hi} 的整数")
+    if c["resolution"] % 64 or c["height"] % 64 or 0 < c["height"] < 256:
+        raise ValueError("分辨率须为 64 的倍数")
+    if type(c["learning_rate"]) not in (float, int) or not 0 < c["learning_rate"] <= 1:
+        raise ValueError("学习率须大于 0 且不超过 1")
+    c["learning_rate"] = float(c["learning_rate"])
+    for key in ("model_ref", "vae_ref", "qwen3_ref", "data_ref"):
+        if c[key] and not re.fullmatch(r"[\w-]+/[\w-]+", c[key], re.ASCII):
+            raise ValueError(f"{key} 应为 owner/slug")
+    c["image_dir"] = c["image_dir"] or "."
+    if type(c["data_zip"]) is not bool or not isinstance(c["data_groups"], list):
+        raise ValueError("训练目录配置无效")
+    if c["data_zip"] and (not c["image_dir"].lower().endswith(".zip") or c["data_groups"]):
+        raise ValueError("请重新选择 ZIP 文件")
+    seen = set()
+    for g in c["data_groups"]:
+        if (not isinstance(g, dict) or set(g) != {"name", "count", "repeats"}
+                or not isinstance(g["name"], str) or not g["name"].isprintable()
+                or any(ch in g["name"] for ch in "/\\:") or g["name"] in seen
+                or type(g["count"]) is not int or g["count"] < 1
+                or type(g["repeats"]) is not int or repeat_prefix(g["name"]) != g["repeats"]):
+            raise ValueError("训练子目录或重复次数无效，请重新选择数据集")
+        seen.add(g["name"])
+    for key in ("model", "vae", "qwen3", "image_dir"):
+        value = c[key]
+        if not value or value == "." and key in ("image_dir", "qwen3"):
+            continue
+        if ":" in value or "\\" in value or any(p in ("", ".", "..") for p in value.split("/")):
+            raise ValueError(f"{key} 应为数据集内的相对路径")
+        if key in ("model", "vae") and not value.lower().endswith(".safetensors"):
+            raise ValueError(f"{key} 应为 .safetensors 文件")
+    if c["engine"] == "sdxl":
+        c["qwen3"] = c["qwen3_ref"] = ""
+    training.active(c)
+    return c
+
+
+def _inputs(c):
+    refs = {"IMAGE_DIR": (c["data_ref"], c["image_dir"]),
+            "MODEL": (c["model_ref"], c["model"])}
+    if c["vae"] or c["engine"] == "anima":
+        refs["VAE"] = (c["vae_ref"] or c["model_ref"], c["vae"])
+    if c["engine"] == "anima":
+        refs["QWEN3"] = (c["qwen3_ref"] or c["model_ref"], c["qwen3"])
+    refs.update(training.extra_inputs(training.active(c)))
+    return refs
+
+
+def _settings(c):
+    return training.compile_options(c)[0]
+
+
+def _plan(c):
+    settings, dataset, subset, a = training.compile_options(c)
+    return dict(settings=settings, dataset=dataset, subset=subset, logs=a["logging_dir"], output=a["output_dir"],
+                groups=c["data_groups"], archive=c["data_zip"],
+                stage=bool(a.get("cache_latents_to_disk") or a.get("cache_text_encoder_outputs_to_disk")
+                           or a.get("prefer_json_caption")),
+                json_labels=a.get("prefer_json_caption", False), random_prompt=a.get("randomly_choice_prompt", False),
+                prompt=training.prompt(a, c["engine"] == "anima"))
+
+
+def _internet(c):
+    # SDXL loads CLIP tokenizers not present in the runtime archive.
+    return not c["use_pack"] or c["engine"] == "sdxl" or c["internet"]
+
+
+def preview(cfg):
+    c = normalize(cfg)
+    plan = _plan(c)
+    missing = []
+    paths = {}
+    for key, (ref, path) in _inputs(c).items():
+        if not ref or not path:
+            missing.append({"IMAGE_DIR": "训练集", "MODEL": "底模", "VAE": "VAE", "QWEN3": "Qwen3"}[key])
+        paths[key] = str(PurePosixPath("/kaggle/input/datasets", ref, path)) if ref and path else "<待选择>"
+    train, dataset = render_files(plan, paths, f"/kaggle/working/{plan['output']}/<本次任务>")
+    if c["data_zip"]:
+        dataset = dataset.partition("[[datasets.subsets]]")[0] + "\n# ZIP 在云端解压后，按各图片目录生成 subsets 并读取目录重复次数。"
+    settings = plan["settings"]
+    duration = f"{settings['max_train_steps']} 步" if "max_train_steps" in settings else f"{c['epochs']} 轮"
+    return dict(cfg=c, missing=missing, toml=train, dataset_toml=dataset, prompt=plan["prompt"],
+                internet=_internet(c), stage=plan["stage"], sources=sorted({r for r, _ in _inputs(c).values() if r}),
+                summary=f"{c['engine'].upper()} · T4 × {c['num_gpus']} · {c['resolution']}×{c['height'] or c['resolution']} · "
+                        f"Rank {c['rank']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
+
+
+def _check_sources(c):
+    from assets import source_files
+    inventory = {}
+    a = training.active(c)
+    ext = a["caption_extension"]
+    count = 0
+    for key, (ref, path) in _inputs(c).items():
+        if ref not in inventory:
+            inventory[ref] = {PurePosixPath(row["path"]) for row in source_files(ref)}
+        files = inventory[ref]
+        target = PurePosixPath(path)
+        if key == "IMAGE_DIR" and c["data_zip"]:
+            if target not in files:
+                raise ValueError("找不到所选 ZIP，请刷新数据集")
+            continue
+        if key == "IMAGE_DIR" and c["data_groups"]:
+            choices = training_choices(files, ext, a.get("prefer_json_caption"))
+            grouped = next((i for i in choices if i.get("groups") and i["path"] == path), None)
+            if not grouped or grouped["groups"] != c["data_groups"]:
+                raise ValueError("训练子目录或图片数量已变化，请重新选择训练集")
+            if grouped["missing"]:
+                raise ValueError(f"训练子目录中有 {grouped['missing']} 张图片缺少标签")
+            count = grouped["count"]
+            continue
+        if key in ("IMAGE_DIR", "reg_data_dir"):
+            images = [f for f in files if f.parent == target and
+                      f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}]
+            if not images:
+                raise ValueError(f"{ref}/{path} 下没有图片，请选择直接包含图片的目录")
+            if key == "reg_data_dir":
+                continue
+            missing = [f.name for f in images if f.with_suffix(ext) not in files
+                       and not (a.get("prefer_json_caption") and f.with_suffix(".json") in files)]
+            if missing:
+                raise ValueError(f"{len(missing)} 张图缺少同名 {ext}，如 {missing[0]}")
+            count = len(images)
+        elif key == "QWEN3" and not path.lower().endswith(".safetensors"):
+            if target / "config.json" not in files or not any(
+                    f.parent == target and f.suffix == ".safetensors" for f in files):
+                raise ValueError("请选择 Qwen3 权重或包含 config.json 和权重的目录")
+        elif key in ("resume", "t5_tokenizer_path"):
+            if not any(p.parent == target for p in files):
+                raise ValueError(f"未找到目录 {ref}/{path}")
+        elif target not in files:
+            raise ValueError(f"未找到 {ref}/{path}")
+    return count
+
+
+_RESOLVE = '''
+from pathlib import Path
+
+def mount(ref, rel):
+    slug = ref.split("/")[1]
+    base = Path("/kaggle/input")
+    # Kaggle supports both owner-scoped and legacy flat mount layouts.
+    roots = [base / "datasets" / ref, base / ref]
+    if len({src for src, _ in INPUTS.values() if src.endswith("/" + slug)}) == 1:
+        roots.append(base / slug)
+    for root in roots:
+        if root.is_dir():
+            return str(root / rel)
+    raise FileNotFoundError(f"未找到已挂载数据集 {ref}")
+
+PATHS = {k: mount(*pair) for k, pair in INPUTS.items()}
+IMAGE_DIR = PATHS["IMAGE_DIR"]
+MODEL = PATHS["MODEL"]
+VAE = PATHS.get("VAE", "")
+QWEN3 = PATHS.get("QWEN3", "")
+'''
+
+
+def _generate(c, ref):
+    nb = nbformat.read(ROOT / "cloud/training.ipynb", as_version=4)
+    cells = {cell.id: cell for cell in nb.cells}
+    inputs = _inputs(c)
+    values = {name.upper(): c[name] for name in (
+        "engine", "output_name", "resolution", "repeats", "epochs", "rank", "learning_rate", "batch_size")}
+    plan = _plan(c)
+    values.update(RUN_TRAINING=True, NUM_GPUS=c["num_gpus"], INPUTS=inputs, PLAN=plan)
+    cells["parameters"].source = "".join(f"{k} = {v!r}\n" for k, v in values.items()) + "SETTINGS = PLAN['settings']\n" + _RESOLVE
+    cells["overview"].source = (
+        "# LoRA Scripts Next · 私密训练任务\n\n由本地工作台生成。重新运行会使用 GPU 配额并启动训练。")
+    cloud = ROOT / "cloud"
+    cells["inspect"].source = "\n".join((cloud / file).read_text(encoding="utf8")
+                                         for file in ("data_layout.py", "inspect_inputs.py"))
+    prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in ("config_files.py", "prepare.py"))
+    cells["train"].source = prepare + "\n" + cells["train"].source
+    nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
+        (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
+    slug = ref.split("/")[1]
+    meta = dict(id=ref, title=slug.replace("-", " "), language="python", kernel_type="notebook",
+                code_file="train.ipynb", is_private=True, enable_gpu=True, enable_tpu=False,
+                enable_internet=_internet(c), dataset_sources=sorted({r for r, _ in inputs.values()}),
+                kernel_sources=[], competition_sources=[], model_sources=[])
+    if c["use_pack"]:
+        import env_pack
+        if not env_pack.status()["ready"]:
+            raise ValueError("环境包尚未就绪，请等待完成或改用在线安装")
+        env_pack.attach(nb, meta)
+    if plan["settings"].get("log_with") == "wandb":
+        cells["provision"].source += '\nENV.pop("WANDB_DISABLED", None)\nENV["WANDB_MODE"] = "offline"'
+    nbformat.validate(nb)
+    for cell in nb.cells:
+        if cell.cell_type == "code":
+            compile(cell.source, cell.id, "exec")
+    return nb, meta
+
+
+def _user():
+    from kaggle import api
+    user = api.get_config_value("username")
+    if not user or not re.fullmatch(r"[\w-]+", user, re.ASCII):
+        raise ValueError("请先使用 setup-kaggle.cmd 连接 Kaggle 账号")
+    return user
+
+
+def _save(job):
+    slug = job["ref"].split("/")[1]
+    folder = JOBS / slug
+    folder.mkdir(exist_ok=True, parents=True)
+    with _saving:
+        draft = folder / "job.tmp"
+        draft.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+        draft.replace(folder / "job.json")
+
+
+def list_jobs():
+    """Track the original at latest and keep Studio jobs pinned."""
+    owner = _user()
+    metadata = TEMPLATE / "kernel-metadata.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))["id"] if metadata.is_file() else ""
+    records = []
+    for path in JOBS.glob("*/job.json"):
+        job = json.loads(path.read_text(encoding="utf-8"))
+        if job["ref"] == f"{owner}/{path.parent.name}" and job["ref"] != original:
+            records.append(job)
+    if original.startswith(owner + "/"):
+        records.append(dict(ref=original, name="LoRA Scripts Next · 原始 Notebook", engine="check",
+                            state="UNKNOWN", version=None, detail="", url=f"https://www.kaggle.com/code/{original}",
+                            created=""))
+    return sorted(records, key=lambda j: j["created"], reverse=True)
+
+
+def _lookup(ref):
+    for job in list_jobs():
+        if job["ref"] == ref:
+            return job
+    raise ValueError("该任务不在当前账号的本地记录中")
+
+
+def _version(job):
+    if job["engine"] == "check":
+        return job["ref"]
+    return f"{job['ref']}/{job['version']}"
+
+
+def status(ref):
+    from kaggle import api
+    job = _lookup(ref)
+    if job.get("rejected"):
+        return job
+    result = api.kernels_status(_version(job))
+    job.update(state=result.status.name, detail=result.failure_message or "")
+    if job["engine"] != "check":
+        _save(job)
+    return job
+
+
+def submit(cfg):
+    from kaggle import api
+    plan = preview(cfg)
+    if plan["missing"]:
+        raise ValueError("尚未选择 " + "、".join(plan["missing"]))
+    if not _submitting.acquire(blocking=False):
+        raise ValueError("上一个任务正在提交中，请勿重复点击")
+    try:
+        c = plan["cfg"]
+        for other in list_jobs():
+            if (other.get("cfg") == c and other["state"] not in FINAL
+                    and status(other["ref"])["state"] not in FINAL):
+                raise ValueError(f"同一配置已有未结束的任务 {other['ref']}，请先查看任务状态")
+        count = _check_sources(c)
+        q = api.quota_view().gpu_quota
+        if not q or not q.total_time_allowed:
+            raise ValueError("未获取到 GPU 配额，请检查 Kaggle 账号")
+        remaining = q.total_time_allowed.total_seconds() - sum(
+            t.total_seconds() for t in (q.time_used, q.time_reserved) if t)
+        timeout = min(c["timeout_minutes"] * 60, int(remaining))
+        if timeout < 60:
+            raise ValueError("可用 GPU 配额不足 1 分钟，未提交训练")
+        now = datetime.now(timezone.utc)
+        slug = f"lora-{c['engine']}-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(6)}"
+        ref = f"{_user()}/{slug}"
+        nb, meta = _generate(c, ref)
+        folder = JOBS / slug
+        folder.mkdir(parents=True)
+        nbformat.write(nb, folder / meta["code_file"])
+        (folder / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        job = dict(ref=ref, name=c["output_name"], engine=c["engine"], created=now.isoformat(),
+                   url=f"https://www.kaggle.com/code/{ref}", version=1, cfg=c, count=count,
+                   timeout_seconds=timeout, state="UNKNOWN", detail="待确认提交状态")
+        # Record before the network call, so a dropped response cannot silently start a duplicate job.
+        _save(job)
+        try:
+            result = api.kernels_push(str(folder), timeout=str(timeout), acc="NvidiaTeslaT4")
+        except Exception as exc:
+            if (isinstance(exc, HTTPError) and exc.response is not None
+                    and exc.response.status_code in (400, 401, 403, 404, 422, 429)):
+                job.update(state="ERROR", rejected=True, detail=f"Kaggle 拒绝提交（HTTP {exc.response.status_code}）")
+                _save(job)
+                raise
+            raise RuntimeError(f"尚未确认任务 {ref} 是否提交成功，请先检查 Kaggle 任务列表") from exc
+        if not result:
+            raise RuntimeError(f"Kaggle 响应为空，请先核对 {ref} 的任务状态")
+        if result.error:
+            job.update(state="ERROR", rejected=True, detail=result.error)
+            _save(job)
+            raise ValueError(result.error)
+        job.update(state="QUEUED", detail="", version=result.version_number or 1)
+        if result.invalid_dataset_sources or result.invalid_kernel_sources:
+            job.update(detail="Kaggle 报告挂载源无效，请立即查看 Notebook 日志")
+        _save(job)
+        return job
+    finally:
+        _submitting.release()
+
+
+_streams = {}
+_stream_lock = Lock()
+
+
+def _collect_metrics(line, series):
+    for part in line.split("LORA_TB ")[1:]:
+        try:
+            record, _ = json.JSONDecoder().raw_decode(part)
+            step, values = record["step"], record["values"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        if type(step) is not int or not 0 <= step < 2**53 or not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            if name and type(value) in (int, float) and -math.inf < value < math.inf:
+                series.setdefault(name, {})[step] = value
+
+
+def _follow(version, lines, series):
+    """Keep a single live reader per job. Charts outlive the rolling text window."""
+    from kaggle import api
+    try:
+        with _stream_lock:
+            lines.clear()
+        for event in api.kernels_logs_stream(version):
+            line = event.get("data") or ""
+            # Some Kaggle SSE responses omit charset and requests guesses Latin-1.
+            if not line.isascii():
+                try:
+                    line = line.encode("latin-1").decode("utf-8")
+                except UnicodeError:
+                    pass
+            with _stream_lock:
+                _collect_metrics(line, series)
+                lines.append(line.rstrip()[-4096:])
+    except Exception:
+        with _stream_lock:
+            lines.append("实时日志连接中断，请刷新日志。")
+
+
+def _read_log(ref, charts=False):
+    from kaggle import api
+    job = _lookup(ref)
+    if job.get("rejected"):
+        return job, job["detail"], {}
+    if job["state"] not in FINAL:
+        job = status(ref)
+    version = _version(job)
+    with _stream_lock:
+        if job["state"] == "RUNNING":
+            worker, lines, series = _streams.get(version, (None, deque(maxlen=1500), {}))
+            if not worker or not worker.is_alive():
+                worker = Thread(target=_follow, args=(version, lines, series), daemon=True)
+                _streams[version] = (worker, lines, series)
+                worker.start()
+            points = {k: v.copy() for k, v in series.items()} if charts else {}
+            return job, "\n".join(lines)[-160000:] or "正在连接 Kaggle 实时日志…", points
+        _streams.pop(version, None)
+    if job["state"] not in FINAL:
+        return job, job.get("detail") or "等待 Kaggle 分配运行资源…", {}
+    raw = api.kernels_logs(version)
+    try:
+        events = json.loads(raw)
+    except json.JSONDecodeError:
+        events = None
+    if isinstance(events, list):
+        raw = "\n".join(e["data"].rstrip() for e in events if isinstance(e, dict) and e.get("data"))
+    series = {}
+    if charts:
+        _collect_metrics(raw, series)
+    return job, raw[-160000:] or job.get("detail") or "暂无日志", series
+
+
+def logs(ref):
+    return _read_log(ref)[1]
+
+
+def metrics(ref):
+    job, _, series = _read_log(ref, charts=True)
+    return {"state": job["state"], "series": {k: sorted(v.items()) for k, v in series.items()}}
+
+
+def download(ref):
+    from kaggle import api
+    job = status(ref)
+    if job["engine"] == "check":
+        raise ValueError("请在原始 Notebook 选择要下载的版本")
+    if job.get("rejected"):
+        raise ValueError("该任务未提交成功，无云端输出")
+    if job["state"] not in FINAL:
+        raise ValueError("任务尚未结束，请在结束后下载结果")
+    slug = ref.split("/")[1]
+    dest = OUTPUT / f"{slug}-v{job['version']}-{secrets.token_hex(4)}"
+    if not dest.resolve().is_relative_to(ROOT):
+        raise ValueError("输出目录必须位于当前项目内")
+    dest.mkdir(parents=True)
+    # Ordinary relative components only, no Windows drives, parent segments or ADS.
+    pattern = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
+    try:
+        files, _ = api.kernels_output(_version(job), str(dest), file_pattern=pattern, page_size=200)
+    except Exception as exc:
+        raise RuntimeError(f"下载失败，可能存在不完整文件。请检查 {dest} 并重试") from exc
+    if not files:
+        raise ValueError("该版本没有可下载的权重、配置或日志")
+    return {"path": str(dest), "files": [str(Path(p).relative_to(dest)) for p in files]}
