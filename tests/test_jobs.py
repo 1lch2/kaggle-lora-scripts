@@ -9,10 +9,11 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import env_pack
 import jobs
+from cloud.checkpoint_publish import checkpoint_publisher
 
 
 def dataset(ref):
@@ -182,7 +183,8 @@ class JobChecks(TestCase):
                          save_every_n_epochs="", save_every_n_steps=25, cache_latents_to_disk=True,
                          prefer_json_caption=True, optimizer_args_custom=["weight_decay=0.1"],
                          ui_custom_params="max_grad_norm = 0.5", caption_tag_dropout_rate=0)
-                c = self.cfg | dict(num_gpus=n, height=1024, advanced=a, optimizer="Prodigy", use_pack=True)
+                c = self.cfg | dict(num_gpus=n, height=1024, advanced=a, optimizer="Prodigy", use_pack=True,
+                                    checkpoint_sync=False)
                 plan = jobs.preview(c)
                 nb, meta = jobs._generate(c, "me/test-job")
                 self.assertFalse(meta["enable_internet"])
@@ -302,6 +304,12 @@ class JobChecks(TestCase):
             self.assertEqual(jobs.logs("me/original"), "latest")
             self.api.kernels_status.assert_called_once_with("me/original")
             self.api.kernels_logs.assert_called_once_with("me/original")
+            for target in (None, "other/original-ckpt-0123456789abcdef", "me/original-ckpt-../secret"):
+                with self.assertRaises(ValueError):
+                    jobs.checkpoints("me/original", target)
+            target = "me/original-ckpt-0123456789abcdef"
+            with patch.object(jobs, "checkpoint_dataset", return_value=SimpleNamespace(versions=[])):
+                self.assertEqual(jobs.checkpoints("me/original", target)["dataset"], target)
 
     def test_quota_duplicate_guard_and_version_pinning(self):
         record = jobs.submit(self.cfg)
@@ -318,6 +326,107 @@ class JobChecks(TestCase):
         self.api.kernels_logs.return_value = json.dumps([{"data": "check\n"}, {"data": "成功"}])
         self.assertEqual(jobs.logs(record["ref"]), "check\n成功")
         self.api.kernels_logs.assert_called_once_with(record["ref"] + "/1")
+
+    def test_checkpoint_roundtrip_and_cancelled_job(self):
+        job = jobs.submit(self.cfg)
+        self.enterContext(patch.object(jobs, "ROOT", self.base))
+        self.enterContext(patch.object(jobs, "OUTPUT", self.base / "output"))
+        ref, target = job["ref"], job["checkpoint_ref"]
+        self.assertEqual(target, ref + "-ckpt")
+        self.assertLessEqual(len(target.split("/")[1]), 50)
+        nb = jobs.nbformat.read(jobs.JOBS / ref.split("/")[1] / "train.ipynb", 4)
+        self.assertIn(repr(target), nb.cells[1].source)
+        self.assertIn("with checkpoint_monitor(", nb.cells[-1].source)
+        client = MagicMock()
+        self.api.build_kaggle_client.return_value.__enter__ = Mock(return_value=client)
+        self.api.build_kaggle_client.return_value.__exit__ = Mock(return_value=False)
+        data = SimpleNamespace(id=18, ref=target, is_private=True, versions=[], current_version_number=0)
+        client.datasets.dataset_api_client.get_dataset.return_value = data
+        self.api.dataset_status.return_value = "ready"
+        versions = {}
+        def upload(tmp, **options):
+            folder = Path(tmp)
+            meta = json.loads((folder / "dataset-metadata.json").read_text())
+            self.assertEqual(meta["id"], target)
+            self.assertFalse(options["delete_old_versions" if versions else "public"])
+            number = len(versions) + 1
+            versions[number] = {p.name: p.read_bytes() for p in folder.iterdir() if p.suffix != ".json"}
+            self.assertEqual(len(versions[number]), 2)
+            data.versions.append(SimpleNamespace(version_number=number, status="Ready"))
+            data.current_version_number = number
+            return SimpleNamespace(error="", status="ok")
+        def listing(key):
+            files = versions[int(key.split("/")[-1])]
+            return SimpleNamespace(files=[SimpleNamespace(name=n, total_bytes=len(b)) for n, b in files.items()])
+        def download(key, name, path, **opts):
+            self.assertEqual(key, target + "/1")
+            (Path(path) / name).write_bytes(versions[1][name])
+        self.api.dataset_create_new.side_effect = self.api.dataset_create_version.side_effect = upload
+        self.api.dataset_list_files.side_effect = listing
+        self.api.dataset_download_file.side_effect = download
+        publish = checkpoint_publisher(target, job["name"])
+        for n in (1, 2):
+            weight = self.base / f"角色_1-{n:06}.safetensors"
+            weight.write_bytes(bytes([n]))
+            publish(weight)
+        files = jobs.checkpoints(ref)["files"]
+        self.assertEqual([f["version"] for f in files], [2, 1])
+        self.assertEqual(files[1]["name"], "角色_1-000001.safetensors")
+        self.api.kernels_status.return_value.status.name = "CANCEL_ACKNOWLEDGED"
+        jobs.status(ref)
+        versions[1]["lora-000001.safetensors"] = b"x"
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            jobs.download_checkpoint(ref, 1)
+        self.assertFalse(list(jobs.OUTPUT.rglob("*.safetensors")))
+        versions[1]["lora-000001.safetensors"] = bytes([1])
+        saved = Path(jobs.download_checkpoint(ref, 1)["path"])
+        self.assertEqual(saved.read_bytes(), bytes([1]))
+        self.assertEqual(saved.name, files[1]["name"])
+        data.is_private = False
+        with self.assertRaisesRegex(ValueError, "私有"):
+            jobs.download_checkpoint(ref, 2)
+        with self.assertRaisesRegex(ValueError, "私有"):
+            publish(weight)
+
+    def test_running_outputs_use_versioned_session_paths_across_pages(self):
+        self.api.kernels_push.return_value.version_number = 3
+        ref = jobs.submit(self.cfg)["ref"]
+        client = self.api.build_kaggle_client.return_value = Mock()
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        listing = client.kernels.kernels_api_client.list_kernel_session_output
+        def page(req):
+            self.assertEqual((req.user_name + "/" + req.kernel_slug, req.version_label), (ref, "v3"))
+            names = ["lora/a.toml", "../escape.log"] if not req.page_token else ["lora/b.safetensors"]
+            return SimpleNamespace(files=[SimpleNamespace(file_name=n) for n in names],
+                                   next_page_token="" if req.page_token else "more", log="")
+        listing.side_effect = page
+        self.assertEqual(jobs.outputs(ref), dict(state="RUNNING", has_log=False,
+                                                files=["lora/a.toml", "lora/b.safetensors"]))
+        self.assertEqual(listing.call_count, 2)
+        self.api.kernels_output.assert_not_called()
+
+    def test_running_download_only_matches_selected_files(self):
+        ref = jobs.submit(self.cfg)["ref"]
+        self.enterContext(patch.object(jobs, "ROOT", self.base))
+        self.enterContext(patch.object(jobs, "OUTPUT", self.base / "output"))
+        for bad in [["../a.log"], ["a:b.txt"], ["a.*"], "a.log", [1]]:
+            with self.assertRaises(ValueError):
+                jobs.download(ref, bad)
+        self.api.kernels_output.assert_not_called()
+        self.api.kernels_output.return_value = ([], "")
+        with self.assertRaisesRegex(ValueError, "尚未提供"):
+            jobs.download(ref)
+        self.assertEqual(list(jobs.OUTPUT.iterdir()), [])
+        weight = "lora/model.1.safetensors"
+        def output(version, path, file_pattern, page_size):
+            self.assertEqual(version, ref + "/1")
+            self.assertIsNotNone(re.search(file_pattern, weight))
+            for name in ["other/" + weight, weight + ".log", weight.replace(".", "x", 1)]:
+                self.assertIsNone(re.search(file_pattern, name))
+            return [str(Path(path) / weight)], ""
+        self.api.kernels_output.side_effect = output
+        self.assertEqual(jobs.download(ref, [weight])["files"], [weight])
 
     def test_rejected_submission_can_retry_and_download_safely(self):
         self.api.kernels_push.return_value.error = "Rejected"

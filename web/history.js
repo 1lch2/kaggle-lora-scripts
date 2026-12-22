@@ -98,7 +98,8 @@ function renderJobs() {
       ${job.detail ? `<p class="notice section-gap">${esc(job.detail)}</p>` : ''}
       <div class="section-gap actions">${btn('log' + i, '查看日志', 'code')}
         ${job.rejected ? '' : btn('metrics' + i, '训练曲线', 'chart')}
-        ${job.engine !== 'check' && ['COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state) && !job.rejected ? btn('download' + i, '下载结果', 'download') : ''}
+        ${(job.checkpoint_ref || job.engine === 'check') && !job.rejected ? btn('checkpoints' + i, '中途权重', 'download') : ''}
+        ${job.engine !== 'check' && ['RUNNING', 'CANCEL_REQUESTED', 'COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state) && !job.rejected ? btn('download' + i, '查看 Output', 'download') : ''}
         ${job.cfg ? btn('clone' + i, '复用配置', 'sliders') : ''}
         ${job.rejected ? '' : outLink(job.url, ongoing(job.state) ? '前往 Kaggle 管理' : '打开 Notebook')}
       </div>
@@ -110,18 +111,9 @@ function renderJobs() {
   historyItems.forEach((job, i) => {
     $('#log' + i).onclick = () => viewLog(job)
     if ($('#metrics' + i)) $('#metrics' + i).onclick = () => showMetrics(job)
-    if ($('#download' + i))
-      action(
-        '#download' + i,
-        async () => {
-          const r = await api('download', { ref: job.ref })
-          modal(
-            '已下载到本机',
-            `<div class="block"><p class="task-name">${esc(r.path)}</p><pre class="log" tabindex="0" aria-label="下载的文件">${esc(r.files.join('\n'))}</pre></div>`,
-          )
-        },
-        '下载中…',
-      )
+    if ($('#checkpoints' + i)) $('#checkpoints' + i).onclick = () =>
+      job.engine === 'check' ? pickCheckpointRun(job) : viewCheckpoints(job)
+    if ($('#download' + i)) $('#download' + i).onclick = () => viewOutputs(job)
     if (job.cfg)
       $('#clone' + i).onclick = () => {
         applyConfig({num_gpus: 1, ...job.cfg}, job.count)
@@ -130,6 +122,185 @@ function renderJobs() {
         recount()
       }
   })
+}
+function pickCheckpointRun(job) {
+  modal('选择原始 Notebook 的训练记录',
+    '<div class="block"><p>每次手动训练都会生成独立的私有 Dataset。请核对训练日志中的 Dataset 链接，再选择对应记录。</p><div class="choices" id="checkpoint-runs"></div></div>',
+    btn('refresh-runs', '刷新', 'refresh') + btn('run-log', '查看日志', 'code'), true)
+  const list = $('#checkpoint-runs')
+  $('#run-log').onclick = () => viewLog(job)
+  action('#refresh-runs', async () => {
+    const runs = (await loadSources(true)).filter((item) =>
+      item.private && item.ref.startsWith(job.ref + '-ckpt-') && /-ckpt-[a-f0-9]{16}$/.test(item.ref))
+    if (!runs.length) {
+      list.textContent = '暂无已同步的记录，请在首次保存完成后刷新。'
+      return
+    }
+    drawSources(list, runs, (ref) => viewCheckpoints({ ...job, checkpoint_ref: ref }), 'model')
+  })
+  $('#refresh-runs').click()
+}
+function viewCheckpoints(job) {
+  const manual = job.engine === 'check'
+  const dataset = manual ? job.checkpoint_ref : undefined
+  modal(
+    '中途权重',
+    `<div class="block">
+      <div class="row"><strong class="task-name">${esc(job.name)}${manual ? '' : ' · ' + jobVersion(job)}</strong>
+        <span id="checkpoint-state">${manual ? '' : tag(job.state)}</span></div>
+      <p class="muted task-name">私有 Dataset · ${esc(job.checkpoint_ref)}</p>
+      <p class="notice" id="checkpoint-status" aria-live="polite">正在读取已同步的权重…</p>
+      <div class="choices" id="checkpoint-list"></div>
+      <p class="muted" id="checkpoint-help"></p>
+    </div>`,
+    btn('refresh-checkpoints', '刷新清单', 'refresh') + btn('checkpoint-log', '查看日志', 'code'),
+    true,
+  )
+  const list = $('#checkpoint-list'), refresh = $('#refresh-checkpoints'), status = $('#checkpoint-status')
+  const active = () => dialog.open && list.isConnected
+  let timer, state = job.state
+  $('#checkpoint-log').onclick = () => viewLog(job)
+  function schedule() {
+    if (active() && ongoing(state)) timer = setTimeout(() => { if (active()) refresh.click() }, 30000)
+  }
+  async function download(version) {
+    clearTimeout(timer)
+    refresh.disabled = true
+    list.inert = true
+    try {
+      const r = await api('checkpoints/download', { ref: job.ref, version, dataset })
+      if (!active()) return toast('校验通过，已下载到 ' + r.path)
+      modal(
+        '权重已下载并通过校验',
+        `<div class="block"><strong class="task-name">${esc(job.name)} · Dataset v${esc(version)}</strong>
+          <p class="task-name">${esc(r.path)}</p>
+          <p class="muted task-name">SHA-256 · ${esc(r.sha256)}</p>
+          ${manual ? '<p class="notice">请核对本次训练日志中的 Dataset 与所选记录一致，再决定是否停训。</p>' : ongoing(state) ? '<p class="notice">如需提前停止，请前往 Kaggle 手动取消对应的训练版本，并确认任务已停止。</p>' : ''}
+        </div>`,
+        btn('back-checkpoints', '返回权重清单') + outLink(job.url, ongoing(state) ? '前往 Kaggle 管理' : '打开 Notebook'),
+      )
+      $('#back-checkpoints').onclick = () => viewCheckpoints(job)
+    } catch (err) {
+      const message = '下载或校验未成功，请查看日志并重试。' + err.message
+      if (active()) status.textContent = message
+      else toast(message)
+    } finally {
+      list.inert = false
+      refresh.disabled = false
+      schedule()
+    }
+  }
+  action('#refresh-checkpoints', async () => {
+    clearTimeout(timer)
+    list.inert = true
+    try {
+      const result = await api('checkpoints?ref=' + encodeURIComponent(job.ref) +
+        (manual ? '&dataset=' + encodeURIComponent(dataset) : ''))
+      if (!active()) return
+      if (!manual) {
+        state = result.state
+        $('#checkpoint-state').innerHTML = tag(state)
+      }
+      $('#checkpoint-help').textContent = ongoing(state)
+        ? '每 30 秒自动刷新。请等所需权重下载并通过校验后，再前往 Kaggle 手动取消训练。'
+        : '下载后会自动校验 SHA-256。'
+      const files = result.files
+      status.textContent = [result.detail, files.length ? '可下载 ' + files.length + ' 个版本。'
+        : '暂无可下载的权重，请查看任务日志中的保存和同步进度。'].filter(Boolean).join(' ')
+      list.innerHTML = files.map((file, i) => `<div class="line row">
+        <div><strong>${esc(file.name)}</strong><p>Dataset v${esc(file.version)} · ${bytes(file.bytes)}</p></div>
+        ${btn('save-checkpoint' + i, '下载并校验', 'download')}
+      </div>`).join('')
+      files.forEach((file, i) => action('#save-checkpoint' + i, () => download(file.version), '下载中…'))
+    } catch (err) {
+      if (active()) status.textContent = '读取失败，请刷新清单或查看任务日志。' + err.message
+    } finally {
+      list.inert = false
+      schedule()
+    }
+  }, '读取中…')
+  refresh.click()
+}
+function viewOutputs(job) {
+  modal(
+    '任务 Output',
+    `<div class="block"><div class="row"><strong class="task-name">${esc(job.name)} · ${jobVersion(job)}</strong>
+      <span id="output-state">${tag(job.state)}</span></div>
+      <div id="output-list" class="block">正在读取 Kaggle Output…</div></div>`,
+    btn('refresh-output', '刷新清单', 'refresh') + btn('save-output', '下载选中项', 'download', 'primary'),
+    true,
+  )
+  const list = $('#output-list'), refresh = $('#refresh-output'), save = $('#save-output')
+  let timer, files = []
+  const selected = () => $$('.choices input:checked', list).map((box) => files[box.value])
+  const active = () => dialog.open && list.isConnected
+  save.disabled = true
+  async function load() {
+    clearTimeout(timer)
+    save.disabled = true
+    list.inert = true
+    let result
+    try {
+      result = await api('outputs?ref=' + encodeURIComponent(job.ref))
+    } catch (err) {
+      if (!active()) return
+      if (!files.length) list.textContent = '读取失败，请刷新清单重试。'
+      else save.disabled = !selected().length
+      if (err.message.startsWith('The requested URL was not found'))
+        throw Error('当前工作台尚未加载 Output 接口，请重启本机 WebUI 后刷新页面。')
+      throw err
+    } finally {
+      list.inert = false
+    }
+    if (!active()) return
+    $('#output-state').innerHTML = tag(result.state)
+    const running = ongoing(result.state)
+    const previous = files.length ? new Set(selected()) : null
+    files = result.files
+    if (!files.length && !result.has_log) {
+      list.innerHTML = `<p class="notice">${running
+        ? 'Kaggle 暂未提供可下载的文件。已保存的权重可能要等任务结束后才可见。此窗口每 30 秒自动刷新。'
+        : '该版本暂无可下载的权重、配置、样图或日志。'}</p>`
+      if (running) timer = setTimeout(() => { if (active()) refresh.click() }, 30000)
+      return
+    }
+    list.innerHTML = `${running ? '<p class="notice">仅列出 Kaggle 当前提供的文件，任务结束后请刷新查看最终结果。</p>' : ''}
+      ${files.length ? `<div class="row"><label class="check"><input id="output-all" type="checkbox">全选</label>
+        <span class="muted" id="output-count"></span></div>
+        <div class="choices">${files.map((name, i) =>
+          `<label class="check"><input type="checkbox" value="${i}" ${!previous || previous.has(name) ? 'checked' : ''}>${esc(name)}</label>`,
+        ).join('')}</div>` : '<p>当前只有 Notebook 日志。</p>'}
+      <p class="muted">保存到项目 output/ 下的新目录。Kaggle 提供的 Notebook 日志会一并保存。</p>`
+    save.textContent = files.length ? '下载选中项' : '下载日志'
+    save.disabled = false
+    if (!files.length) return
+    const all = $('#output-all')
+    function update() {
+      const n = selected().length
+      all.checked = n === files.length
+      all.indeterminate = n > 0 && !all.checked
+      $('#output-count').textContent = `已选 ${n} / ${files.length} 个文件`
+      save.disabled = n === 0
+    }
+    all.onchange = () => $$('.choices input', list).forEach((box) => (box.checked = all.checked))
+    list.onchange = update
+    update()
+  }
+  action('#refresh-output', load, '读取中…')
+  action('#save-output', async () => {
+    refresh.disabled = true
+    list.inert = true
+    try {
+      const r = await api('download', { ref: job.ref, files: selected() })
+      if (!active()) return toast('已下载到 ' + r.path)
+      modal('已下载到本机',
+        `<div class="block"><p class="task-name">${esc(r.path)}</p><pre class="log" tabindex="0" aria-label="下载的文件">${esc(r.files.join('\n'))}</pre></div>`)
+    } finally {
+      list.inert = false
+      refresh.disabled = false
+    }
+  }, '下载中…')
+  refresh.click()
 }
 async function refreshJobs(force = false) {
   if (loadingHistory) return

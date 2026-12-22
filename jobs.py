@@ -1,16 +1,19 @@
 """Create private, versioned Kaggle jobs from the checked-in notebook template."""
 from collections import deque
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import math
 from pathlib import Path, PurePosixPath
 import re
 import secrets
 from threading import Lock, Thread
+from tempfile import TemporaryDirectory
 
 import nbformat
 import training
 from cloud.config_files import render_files
+from cloud.checkpoint_publish import checkpoint_dataset, checkpoint_sha256
 from cloud.data_layout import repeat_prefix, training_choices
 from requests import HTTPError
 
@@ -30,7 +33,7 @@ def defaults():
                 resolution=768, repeats=1, epochs=5, rank=16, alpha=16, learning_rate=1e-4,
                 batch_size=1, optimizer="AdamW", scheduler="constant", seed=42,
                 use_pack=False, timeout_minutes=120, num_gpus=2, height=0, internet=False, advanced={},
-                data_groups=[], data_zip=False)
+                data_groups=[], data_zip=False, checkpoint_sync=True)
 
 
 def normalize(cfg):
@@ -47,7 +50,7 @@ def normalize(cfg):
             c[key] = c[key].strip()
     if c["engine"] not in training.SCHEMAS:
         raise ValueError("不支持的训练引擎")
-    if type(c["use_pack"]) is not bool or type(c["internet"]) is not bool:
+    if any(type(c[k]) is not bool for k in ("use_pack", "internet", "checkpoint_sync")):
         raise ValueError("环境来源和网络选项必须是布尔值")
     if not re.fullmatch(r"[\w-]{1,64}", c["output_name"]):
         raise ValueError("输出名限 1–64 个字母、数字、汉字、短横线或下划线")
@@ -120,7 +123,7 @@ def _plan(c):
 
 def _internet(c):
     # SDXL loads CLIP tokenizers not present in the runtime archive.
-    return not c["use_pack"] or c["engine"] == "sdxl" or c["internet"]
+    return not c["use_pack"] or c["engine"] == "sdxl" or c["internet"] or c["checkpoint_sync"]
 
 
 def preview(cfg):
@@ -214,6 +217,10 @@ QWEN3 = PATHS.get("QWEN3", "")
 '''
 
 
+def _checkpoint_ref(c, ref):
+    return ref + "-ckpt" if c["checkpoint_sync"] else None
+
+
 def _generate(c, ref):
     nb = nbformat.read(ROOT / "cloud/training.ipynb", as_version=4)
     cells = {cell.id: cell for cell in nb.cells}
@@ -221,14 +228,16 @@ def _generate(c, ref):
     values = {name.upper(): c[name] for name in (
         "engine", "output_name", "resolution", "repeats", "epochs", "rank", "learning_rate", "batch_size")}
     plan = _plan(c)
-    values.update(RUN_TRAINING=True, NUM_GPUS=c["num_gpus"], INPUTS=inputs, PLAN=plan)
+    values.update(RUN_TRAINING=True, NUM_GPUS=c["num_gpus"], INPUTS=inputs, PLAN=plan,
+                  CHECKPOINT_REF=_checkpoint_ref(c, ref))
     cells["parameters"].source = "".join(f"{k} = {v!r}\n" for k, v in values.items()) + "SETTINGS = PLAN['settings']\n" + _RESOLVE
     cells["overview"].source = (
         "# LoRA Scripts Next · 私密训练任务\n\n由本地工作台生成。重新运行会使用 GPU 配额并启动训练。")
     cloud = ROOT / "cloud"
     cells["inspect"].source = "\n".join((cloud / file).read_text(encoding="utf8")
                                          for file in ("data_layout.py", "inspect_inputs.py"))
-    prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in ("config_files.py", "prepare.py"))
+    prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in (
+        "config_files.py", "prepare.py", "checkpoint_monitor.py", "checkpoint_publish.py"))
     cells["train"].source = prepare + "\n" + cells["train"].source
     nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
         (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
@@ -344,6 +353,7 @@ def submit(cfg):
         job = dict(ref=ref, name=c["output_name"], engine=c["engine"], created=now.isoformat(),
                    url=f"https://www.kaggle.com/code/{ref}", version=1, cfg=c, count=count,
                    timeout_seconds=timeout, state="UNKNOWN", detail="待确认提交状态")
+        job["checkpoint_ref"] = _checkpoint_ref(c, ref)
         # Record before the network call, so a dropped response cannot silently start a duplicate job.
         _save(job)
         try:
@@ -452,26 +462,150 @@ def metrics(ref):
     return {"state": job["state"], "series": {k: sorted(v.items()) for k, v in series.items()}}
 
 
-def download(ref):
-    from kaggle import api
-    job = status(ref)
+OUTPUT_PATTERN = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
+
+
+def _output_job(ref):
+    job = _lookup(ref)
     if job["engine"] == "check":
         raise ValueError("请在原始 Notebook 选择要下载的版本")
     if job.get("rejected"):
         raise ValueError("该任务未提交成功，无云端输出")
     if job["state"] not in FINAL:
-        raise ValueError("任务尚未结束，请在结束后下载结果")
+        job = status(ref)
+    if job["state"] not in FINAL | {"RUNNING", "CANCEL_REQUESTED"}:
+        raise ValueError("任务尚未开始，请稍后刷新")
+    return job
+
+
+def _checkpoint_job(ref, dataset):
+    job = _lookup(ref)
+    if job["engine"] == "check":
+        if not isinstance(dataset, str) or not re.fullmatch(re.escape(ref) + r"-ckpt-[a-f0-9]{16}", dataset):
+            raise ValueError("请选择原始 Notebook 本次运行产生的私有 Dataset")
+        return dict(job, checkpoint_ref=dataset, name="lora")
+    if job.get("rejected") or job.get("checkpoint_ref") != ref + "-ckpt":
+        raise ValueError("该任务未启用中途权重同步")
+    return job
+
+
+@lru_cache(maxsize=2048)
+def _checkpoint_file(dataset_id, ref, version):
+    # Published versions are immutable. Cache their metadata, never signed URLs.
+    from kaggle import api
+    page = api.dataset_list_files(f"{ref}/{version}")
+    weights, checksums = [], []
+    for item in page.files or []:
+        if re.fullmatch(r"lora(?:-(?:step)?[0-9]+)?\.(?:safetensors|pt|ckpt)", item.name) and item.total_bytes > 0:
+            weights.append(item)
+        match = re.fullmatch(r"sha256-([a-f0-9]{64})\.txt", item.name)
+        if match:
+            checksums.append(match[1])
+    if len(weights) != 1 or len(checksums) != 1:
+        raise ValueError("权重文件或校验信息不完整")
+    return dict(version=version, name=weights[0].name, bytes=weights[0].total_bytes, sha256=checksums[0])
+
+
+def checkpoints(ref, dataset=None):
+    from kaggle import api
+    job = _checkpoint_job(ref, dataset)
+    target = job["checkpoint_ref"]
+    result = dict(dataset=target, files=[], detail="", state=job["state"])
+    try:
+        data = checkpoint_dataset(api, target)
+    except HTTPError as exc:
+        if exc.response is None or exc.response.status_code not in (403, 404):
+            raise
+        result["detail"] = "尚未找到私有 Dataset 或无权访问，请查看训练日志中的同步状态。"
+        return result
+    for v in sorted(data.versions or [], key=lambda v: v.version_number, reverse=True):
+        if v.status.lower() != "ready":
+            result["detail"] = f"版本 v{v.version_number} 尚不可下载 · {v.status}"
+            continue
+        try:
+            item = _checkpoint_file(data.id, target, v.version_number)
+            result["files"].append(dict(item, name=job["name"] + item["name"][4:]))
+        except (HTTPError, ValueError):
+            result["detail"] = f"版本 v{v.version_number} 的文件或校验信息暂不可用，请刷新。"
+    return result
+
+
+def download_checkpoint(ref, version, dataset=None):
+    from kaggle import api
+    job = _checkpoint_job(ref, dataset)
+    target = job["checkpoint_ref"]
+    data = checkpoint_dataset(api, target)
+    if type(version) is not int or not any(v.version_number == version and v.status.lower() == "ready"
+                                          for v in data.versions or []):
+        raise ValueError("该版本尚不可下载，请刷新中途权重")
+    item = _checkpoint_file(data.id, target, version)
+    folder = OUTPUT / target.split("/")[1] / f"v{version}"
+    dest = folder / (job["name"] + item["name"][4:])
+    if not dest.resolve().is_relative_to(ROOT) or dest.is_symlink():
+        raise ValueError("输出目录必须位于当前项目内")
+    folder.mkdir(parents=True, exist_ok=True)
+    result = dict(path=str(dest), sha256=item["sha256"])
+    if dest.exists():
+        if dest.stat().st_size == item["bytes"] and checkpoint_sha256(dest) == item["sha256"]:
+            return result
+        raise ValueError(f"本机已有同名文件但校验不一致，请移走后重试：{dest}")
+    with TemporaryDirectory(dir=folder) as tmp:
+        api.dataset_download_file(f"{target}/{version}", item["name"], path=tmp, quiet=True, unzip=True)
+        path = Path(tmp) / item["name"]
+        if (not path.is_file() or path.stat().st_size != item["bytes"]
+                or checkpoint_sha256(path) != item["sha256"]):
+            raise RuntimeError("权重大小或 SHA-256 不匹配，请重新下载，暂勿停训")
+        path.rename(dest)
+    return result
+
+
+def outputs(ref):
+    from kaggle import api
+    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+    job = _output_job(ref)
+    # Use the same listing as kernels_output. kernels_list_files can omit directories.
+    req = ApiListKernelSessionOutputRequest()
+    req.user_name, req.kernel_slug = ref.split("/")
+    req.version_label = f"v{job['version']}"
+    req.page_size = 200
+    files = []
+    with api.build_kaggle_client() as client:
+        while True:
+            page = client.kernels.kernels_api_client.list_kernel_session_output(req)
+            if not req.page_token:
+                has_log = bool(page.log)
+            files.extend(f.file_name for f in page.files or [] if re.fullmatch(OUTPUT_PATTERN, f.file_name))
+            if not page.next_page_token:
+                break
+            req.page_token = page.next_page_token
+    return dict(state=job["state"], files=sorted(files), has_log=has_log)
+
+
+def download(ref, selected=None):
+    from kaggle import api
+    job = _output_job(ref)
+    pattern = OUTPUT_PATTERN
+    if selected is not None:
+        if not isinstance(selected, list) or any(
+                not isinstance(p, str) or not re.fullmatch(OUTPUT_PATTERN, p) for p in selected):
+            raise ValueError("无效的输出文件名")
+        # The CLI saves the Notebook log independently of the file filter.
+        pattern = r"\A(?:" + "|".join(map(re.escape, selected)) + r")\Z" if selected else r"(?!)"
     slug = ref.split("/")[1]
     dest = OUTPUT / f"{slug}-v{job['version']}-{secrets.token_hex(4)}"
     if not dest.resolve().is_relative_to(ROOT):
         raise ValueError("输出目录必须位于当前项目内")
     dest.mkdir(parents=True)
-    # Ordinary relative components only, no Windows drives, parent segments or ADS.
-    pattern = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
     try:
         files, _ = api.kernels_output(_version(job), str(dest), file_pattern=pattern, page_size=200)
     except Exception as exc:
         raise RuntimeError(f"下载失败，可能存在不完整文件。请检查 {dest} 并重试") from exc
     if not files:
+        dest.rmdir()
+        if job["state"] not in FINAL:
+            raise ValueError("Kaggle 尚未提供可下载的 Output，请稍后刷新")
         raise ValueError("该版本没有可下载的权重、配置或日志")
-    return {"path": str(dest), "files": [str(Path(p).relative_to(dest)) for p in files]}
+    names = [Path(p).relative_to(dest).as_posix() for p in files]
+    if selected and set(selected) - set(names):
+        raise RuntimeError(f"部分所选文件已不可用，请刷新清单。已下载的文件位于 {dest}")
+    return {"path": str(dest), "files": names}

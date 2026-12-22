@@ -319,10 +319,16 @@ function summary() {
   })
   $('#gpu-title').textContent = 'Tesla T4 × ' + cfg.num_gpus
   $('#hardware').textContent = cfg.num_gpus === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
+  const sync = fields.namedItem('checkpoint_sync')
+  sync.disabled = !Object.hasOwn(defaultCfg, 'checkpoint_sync')
+  $('#checkpoint-hint').textContent = sync.disabled ? '请重启本机 WebUI 后刷新页面以启用此功能。'
+    : !cfg.checkpoint_sync ? '关闭后仅通过 Notebook Output 获取权重。'
+    : !save.length ? '当前只在训练结束时保存。请设置每几轮或每几步保存一次，才能中途下载。'
+    : '每次保存后上传到本次任务的私有 Dataset。可在「任务记录」下载各版本。'
   const net = fields.namedItem('internet')
-  net.disabled = !cfg.use_pack || cfg.engine === 'sdxl'
+  net.disabled = cfg.checkpoint_sync || !cfg.use_pack || cfg.engine === 'sdxl'
   net.checked = net.disabled || cfg.internet
-  $('#network-hint').textContent = !cfg.use_pack ? '在线安装需要联网' : cfg.engine === 'sdxl' ? '联网获取 SDXL 分词器' : cfg.internet ? '允许云端任务访问网络' : '从私有 Dataset 离线运行'
+  $('#network-hint').textContent = cfg.checkpoint_sync ? '同步中途权重需要联网' : !cfg.use_pack ? '在线安装需要联网' : cfg.engine === 'sdxl' ? '联网获取 SDXL 分词器' : cfg.internet ? '允许云端任务访问网络' : '从私有 Dataset 离线运行'
   const hints = []
   if (cfg.optimizer.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
   if (cfg.optimizer === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
@@ -391,6 +397,7 @@ form.onsubmit = async (e) => {
       confirmAction(
         '确认启动 T4 × ' + c.num_gpus + ' 训练',
         `<div class="block"><p class="notice">将在 ${esc(q.username)} 下创建新的私密 Notebook，开始后消耗本周 GPU 配额。关闭本地页面不会停止云端任务。</p>
+      ${c.checkpoint_sync ? `<p>本次任务将在 ${esc(q.username)} 账号下新建一个私有 Kaggle Dataset。每次保存时仅上传 LoRA 权重和 SHA-256 校验文件，各版本会保留并占用存储空间。</p>` : ''}
       <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? '私有环境 Dataset' : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
         '确认提交训练',
         async () => {
@@ -522,6 +529,8 @@ async function init() {
     draftKey = 'lora.studio.' + account
     const draft = JSON.parse(localStorage.getItem(draftKey) || '{}')
     applyConfig(draft.cfg || remoteWeights, draft.imageCount)
+    if (draft.cfg && !Object.hasOwn(draft.cfg, 'checkpoint_sync') && cfg.checkpoint_sync)
+      toast('已恢复旧草稿。新增的「同步中途权重」默认开启，需要联网，可在运行计划中关闭。')
     engineDrafts = draft.engineDrafts || {}
     recount()
     window.addEventListener('hashchange', route)

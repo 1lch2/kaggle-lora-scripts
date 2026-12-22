@@ -269,12 +269,32 @@ def metrics():
     return jobs.metrics(request.args["ref"])
 
 
+@app.get("/api/checkpoints")
+def checkpoints():
+    return jobs.checkpoints(request.args["ref"], request.args.get("dataset"))
+
+
+@app.post("/api/checkpoints/download")
+def download_checkpoint():
+    if not transfers.acquire(blocking=False):
+        raise RuntimeError("已有文件正在传输，请等待完成")
+    try:
+        return jobs.download_checkpoint(request.json["ref"], request.json["version"], request.json.get("dataset"))
+    finally:
+        transfers.release()
+
+
+@app.get("/api/outputs")
+def outputs():
+    return jobs.outputs(request.args["ref"])
+
+
 @app.post("/api/download")
 def download():
     if not transfers.acquire(blocking=False):
         raise RuntimeError("已有文件正在传输，请等待完成")
     try:
-        return jobs.download(request.json["ref"])
+        return jobs.download(request.json["ref"], request.json.get("files"))
     finally:
         transfers.release()
 

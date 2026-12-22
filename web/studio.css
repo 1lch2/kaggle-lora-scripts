@@ -968,6 +968,9 @@ dialog h1 {
   overflow: auto;
   overscroll-behavior: contain;
 }
+#checkpoint-list button {
+  flex: none;
+}
 .check {
   display: flex;
   align-items: center;
