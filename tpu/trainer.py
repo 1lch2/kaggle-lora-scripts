@@ -23,12 +23,37 @@ from library import anima_models, strategy_anima
 interpreter, config, expected, images = sys.argv[1:]
 expected, images = int(expected), int(images)
 output = Path(config).parent
-state = dict(latents=0, losses=[], updates=0)
+state = dict(latents=0, text=0, losses=[], updates=0)
+
+
+def encode_text(original):
+    def encode(self, tokenize_strategy, models, tokens, *args, **kwargs):
+        # CPU BF16 kernels on AVX2 can fall back to scalar operations.
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            models[0].float()
+            result = original(self, tokenize_strategy, models, tokens, *args, **kwargs)
+        if not torch.isfinite(result[0]).all():
+            raise FloatingPointError("Non-finite Qwen3 cache")
+        state["text"] += len(result[0])
+        print("Cached Qwen3", state["text"], "/", images, flush=True)
+        return result
+    return encode
+
+
+def adapt_text(original):
+    def preprocess(self, source_hidden_states, *args, **kwargs):
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            self.llm_adapter.float()
+            result = original(self, source_hidden_states.float(), *args, **kwargs)
+        return result.to(source_hidden_states.dtype)
+    return preprocess
 
 
 def count_latents(original):
     def cache(self, vae, image_infos, *args, **kwargs):
-        result = original(self, vae, image_infos, *args, **kwargs)
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            vae.float()
+            result = original(self, vae, image_infos, *args, **kwargs)
         for info in image_infos:
             if info.latents is None or not torch.isfinite(info.latents).all():
                 raise RuntimeError("Invalid latent cache")
@@ -83,7 +108,10 @@ def check_weights():
         if changed != len(up):
             raise ValueError(f"Only {changed} nonzero up projections")
         metadata = f.metadata() or {}
-        print("Checkpoint metadata", {k: metadata.get(k) for k in ("ss_epoch", "ss_steps", "ss_network_module")})
+        fields = {"ss_epoch": "1", "ss_steps": str(expected), "ss_network_module": "networks.lora_anima"}
+        if any(metadata.get(key) != value for key, value in fields.items()):
+            raise ValueError("Checkpoint metadata does not match this epoch")
+        print("Checkpoint metadata", fields)
     return dict(file=path.name, bytes=path.stat().st_size, tensors=len(keys), active=changed,
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
@@ -95,6 +123,10 @@ def forward_blocks(model, *args, **kwargs):
 if __name__ == "__main__":
     link = Bridge(interpreter)
     try:
+        text = strategy_anima.AnimaTextEncodingStrategy
+        text.encode_tokens = encode_text(text.encode_tokens)
+        model = anima_models.Anima
+        model._preprocess_text_embeds = adapt_text(model._preprocess_text_embeds)
         cache = strategy_anima.AnimaLatentsCachingStrategy
         cache.cache_batch_latents = count_latents(cache.cache_batch_latents)
         anima_models.Anima.forward_mini_train_dit = forward_blocks
@@ -106,7 +138,7 @@ if __name__ == "__main__":
     finally:
         link.close()
 
-    if not (link.steps == state["updates"] == len(state["losses"]) == expected and state["latents"] == images):
+    if not (link.steps == state["updates"] == len(state["losses"]) == expected and state["latents"] == state["text"] == images):
         raise RuntimeError(f"Incomplete epoch: {state}, TPU steps={link.steps}")
     state.update(tpu_backward_steps=link.steps, checkpoint=check_weights())
     (output / "verification.json").write_text(json.dumps(state, indent=2))

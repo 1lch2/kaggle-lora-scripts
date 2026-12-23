@@ -11,13 +11,13 @@
 
 ## 配置和边界
 
-参数来自 [plan.json](plan.json)。分辨率 1024，保留原分桶、caption、重复次数和缓存配置。每轮 12 × 2 + 12 × 3 + 8 × 3 = 84 个样本。单设备 batch size 1，梯度累积 1，目标 84 次更新。LoRA rank 16、alpha 8，Prodigy 学习率 1、constant 调度、seed 42。最大轮次从 60 改为 1，计算使用 TPU 原生 BF16，保存仍为 FP16。
+参数来自 [plan.json](plan.json)。分辨率 1024，保留原分桶、caption、重复次数和缓存配置。每轮 12 × 2 + 12 × 3 + 8 × 3 = 84 个样本。单设备 batch size 1，梯度累积 1，目标 84 次更新。LoRA rank 16、alpha 8，Prodigy 学习率 1、constant 调度、seed 42。最大轮次从 60 改为 1，TPU 计算从 FP16 换为原生 BF16，保存仍为 FP16。宿主机上的 VAE、Qwen3 和冻结的文本适配器使用 FP32，避免 CPU 上的 BF16 慢速卷积。
 
 - 宿主进程校验并恢复 `26863d6df9e72b37f3abef2b21d619f9bb8a61ed` 的环境包。原 PyTorch 构建依赖包内的 CUDA 动态库，CPU 侧也需要解压。权重临时复制到本地，避免对挂载盘大量随机读。临时文件不写入 Output。
 - [trainer.py](trainer.py) 启动原始 `scripts/dev/anima_train_network.py`，由它完成配置转换并调用固定的 `vendor/sd-scripts`。宿主 CPU 负责 VAE 和 Qwen3 缓存、噪声和时间步采样、冻结的输入和输出层、条件调制、损失、Prodigy、TensorBoard 和保存。
 - [bridge.py](bridge.py) 把 28 个 DiT 块的前向和反向接入 PyTorch autograd。每块包含自注意力、交叉注意力和 MLP 的 10 个 LoRA 投影。两个解释器通过本机 socketpair 传输数组，底模投影只传一次。没有网络监听端口。
 - [backend.py](backend.py) 在 Kaggle 的 JAX 解释器内运行。各尺寸桶保留实际图像尺寸和原始 RoPE，展平后补齐至 4096 个 patch。自注意力屏蔽补齐的 key，输出恢复原尺寸。反向逐块重算激活，分组处理注意力头以控制峰值内存。
-- 校验要求 32 份有限 latent、84 个有限 loss、84 次反向和 Prodigy 更新。最终重新读取 safetensors，检查 280 个 LoRA 的 840 个张量、精度、数值和非零上投影，并输出 SHA-256。训练通过与否以实际日志和 Output 为准。
+- 校验要求 32 份有限 latent 和文本嵌入、84 个有限 loss、84 次反向和 Prodigy 更新。最终重新读取 safetensors，检查 280 个 LoRA 的 840 个张量、精度、数值和非零上投影，并输出 SHA-256。训练通过与否以实际日志和 Output 为准。
 
 ## 构建和检查
 
