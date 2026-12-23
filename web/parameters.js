@@ -1,7 +1,7 @@
 'use strict'
 // The server uses the same ordered conditions when compiling the active training branch.
 let schemas, remoteWeights, parameterValues = {}, engineDrafts = {}
-const weightKeys = ['model', 'model_ref', 'vae', 'vae_ref', 'qwen3', 'qwen3_ref']
+const weightKeys = ['pretrained_model_name_or_path', 'model_ref', 'vae', 'vae_ref', 'qwen3', 'qwen3_ref']
 const adapterKey = () => cfg.engine === 'anima' ? 'lora_type' : 'network_module'
 const defaultParameter = (f) => f.defaultValue ?? (f.type === 'boolean' ? false : '')
 const parameterValue = (f) => cfg.advanced[f.key] ?? defaultParameter(f)
@@ -49,8 +49,8 @@ $('#parameter-groups').onclick = e => {
 function drawParameters() {
   const groups = schemas[cfg.engine]
   definitions = groups.flatMap(g => g.fields)
-  for (const [name, key] of [['optimizer','optimizer_type'], ['scheduler','lr_scheduler']]) {
-    fields.namedItem(name).innerHTML = optionMarkup(definitions.find(f => f.key === key), cfg[name])
+  for (const key of ['optimizer_type', 'lr_scheduler']) {
+    fields.namedItem(key).innerHTML = optionMarkup(definitions.find(f => f.key === key), cfg[key])
   }
   const adapter = definitions.findIndex(f => f.key === adapterKey())
   $('#adapter').innerHTML = parameterField(definitions[adapter], adapter, true)
@@ -63,11 +63,11 @@ function drawParameters() {
       <div class="fields">${rows.map(f => parameterField(f, definitions.indexOf(f))).join('')}</div>
     </details>`
   }).join('')
-  $('#anima-defaults').hidden = cfg.engine !== 'anima' || !remoteWeights.model
+  $('#anima-defaults').hidden = cfg.engine !== 'anima' || !remoteWeights.pretrained_model_name_or_path
   syncParameters()
 }
 function syncParameters() {
-  const values = {optimizer_type: cfg.optimizer, lr_scheduler: cfg.scheduler, model_train_type: cfg.engine + '-lora'}
+  const values = {optimizer_type: cfg.optimizer_type, lr_scheduler: cfg.lr_scheduler, model_train_type: cfg.engine + '-lora'}
   definitions.forEach((f, i) => {
     if (f.managed || (f.hidden && f.type !== 'const')) return
     const active = f.conditions.every(c => Array.isArray(c.value)

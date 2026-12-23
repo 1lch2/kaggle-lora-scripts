@@ -16,6 +16,7 @@ const tag = (state) =>
   `<span class="tag ${state === 'COMPLETE' ? 'ok' : ongoing(state) ? 'wait' : ['ERROR', 'CONFLICT'].includes(state) ? 'bad' : ''}">${esc(states[state] || state)}</span>`
 let historyItems = [],
   jobError,
+  syncWarning,
   envError,
   loadingHistory = false,
   loadingEnv = false,
@@ -85,8 +86,10 @@ function renderRecent() {
 const jobVersion = (job) => job.engine === 'check' ? '最新版本' : 'v' + esc(job.version)
 function renderJobs() {
   $('#header-tools').innerHTML = btn('refresh-jobs', '刷新任务', 'refresh')
-  action('#refresh-jobs', () => refreshJobs(true))
+  $('#refresh-jobs').disabled = loadingHistory
+  action('#refresh-jobs', () => refreshJobs({ sync: true, force: true }))
   $('#jobs').innerHTML = `<div class="stack">
+    ${syncWarning ? `<p class="notice">${esc(syncWarning)}</p>` : ''}
     ${jobError ? `<p class="notice">${esc(jobError)}</p>` : ''}
     ${
       historyItems
@@ -94,7 +97,7 @@ function renderJobs() {
           (job, i) => `<article>
       <div class="panel-title"><h2 class="task-name">${esc(job.name)}</h2>${tag(job.state)}</div>
       <p class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}${job.created ? ' · ' + dateText(job.created) : ''}</p>
-      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · T4 × ${job.cfg.num_gpus || 1} · ${job.cfg.data_zip ? 'ZIP 数据集' : job.count + ' 张图片'} · ${job.cfg.epochs} 轮 · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
+      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · T4 × ${esc(job.cfg.num_gpus || 1)} · ${job.cfg.data_zip ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${esc(job.cfg.max_train_epochs ?? job.cfg.epochs)} 轮 · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
       ${job.detail ? `<p class="notice section-gap">${esc(job.detail)}</p>` : ''}
       <div class="section-gap actions">${btn('log' + i, '查看日志', 'code')}
         ${job.rejected ? '' : btn('metrics' + i, '训练曲线', 'chart')}
@@ -105,7 +108,7 @@ function renderJobs() {
       </div>
     </article>`,
         )
-        .join('') || '<article class="empty">暂无本地任务记录</article>'
+        .join('') || `<article class="empty">${loadingHistory || jobError === undefined ? '正在读取任务…' : '暂无任务记录'}</article>`
     }
   </div>`
   historyItems.forEach((job, i) => {
@@ -302,21 +305,47 @@ function viewOutputs(job) {
   }, '下载中…')
   refresh.click()
 }
-async function refreshJobs(force = false) {
+async function refreshJobs({ sync = false, force = false } = {}) {
   if (loadingHistory) return
   loadingHistory = true
+  const previous = new Set(historyItems)
+  if (page === 'jobs') $('#refresh-jobs').disabled = true
   try {
-    const jobs = await api('jobs')
+    let jobs
+    if (sync && !force && !historyItems.length) {
+      // Show cached runs while Kaggle is connecting, even on a slow network.
+      jobs = await api('jobs', undefined, AbortSignal.timeout(10000))
+      if (jobs.length && !historyItems.length) {
+        historyItems = jobs
+        jobs.forEach(job => previous.add(job))
+        renderRecent()
+        if (page === 'jobs') renderJobs()
+        if (page === 'tensorboard') syncMetricJobs()
+      }
+    }
+    if (sync) {
+      try {
+        const result = await api('jobs?sync=1', undefined, AbortSignal.timeout(60000))
+        jobs = result.jobs
+        syncWarning = result.warning
+      } catch (e) {
+        syncWarning = '云端同步失败，显示本地任务记录。' + e.message
+      }
+    }
+    jobs ??= await api('jobs', undefined, AbortSignal.timeout(10000))
     const updates = await Promise.allSettled(
       jobs.map((j) =>
-        (force || j.state === 'UNKNOWN' || ongoing(j.state)) && !j.rejected
-          ? api('status?ref=' + encodeURIComponent(j.ref))
+        (force && !syncWarning || j.state === 'UNKNOWN' || ongoing(j.state)) && !j.rejected
+          ? api('status?ref=' + encodeURIComponent(j.ref), undefined, AbortSignal.timeout(30000))
           : j,
       ),
     )
-    historyItems = updates.map((result, i) =>
+    // A submission may have completed after the server took its snapshot.
+    const submitted = historyItems.filter(j => !previous.has(j))
+    const refreshed = updates.map((result, i) =>
       result.status === 'fulfilled' ? result.value : { ...jobs[i], detail: result.reason.message },
     )
+    historyItems = submitted.concat(refreshed.filter(j => !submitted.some(item => item.ref === j.ref)))
     jobError = null
   } catch (e) {
     jobError = e.message

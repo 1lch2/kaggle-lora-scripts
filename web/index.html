@@ -106,17 +106,17 @@
                   >
                   <label>高度 · 留空同宽<input name="height" type="number" min="256" max="2048" step="64" placeholder="与宽度一致" /></label>
                   <label
-                    >训练轮数 · Epochs<input name="epochs" type="number" min="1" max="1000" required
+                    >训练轮数 · Epochs<input name="max_train_epochs" type="number" min="1" max="1000" required
                   /></label>
                   <label
-                    ><span id="repeat-label">重复次数 · Repeats</span><input name="repeats" type="number" min="1" max="1000" required
+                    ><span id="repeat-label">重复次数 · Repeats</span><input name="dataset_repeats" type="number" min="1" max="1000" required
                   /></label>
                   <label
-                    >单卡批量 · Batch size<input name="batch_size" type="number" min="1" max="32" required
+                    >单卡批量 · Batch size<input name="train_batch_size" type="number" min="1" max="32" required
                   /></label>
-                  <label>网络维度 · Rank<input name="rank" type="number" min="1" max="512" required /></label>
+                  <label>网络维度 · Rank<input name="network_dim" type="number" min="1" max="512" required /></label>
                   <label
-                    >网络权重 · Alpha<input name="alpha" type="number" min="1" max="512" required
+                    >网络权重 · Alpha<input name="network_alpha" type="number" min="1" max="512" required
                   /></label>
                   <label
                     >学习率<input
@@ -128,10 +128,10 @@
                       required
                   /></label>
                   <label
-                    >优化器<select name="optimizer"></select></label
+                    >优化器<select name="optimizer_type"></select></label
                   >
                   <label
-                    >学习率调度<select name="scheduler"></select></label
+                    >学习率调度<select name="lr_scheduler"></select></label
                   >
                   <label>随机种子<input name="seed" type="number" min="0" max="4294967295" required /></label>
                   <div id="adapter"></div>

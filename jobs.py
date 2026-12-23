@@ -25,20 +25,34 @@ OUTPUT = ROOT / "output"
 FINAL = {"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"}
 _submitting = Lock()
 _saving = Lock()
+ALIASES = dict(rank="network_dim", alpha="network_alpha", epochs="max_train_epochs",
+               batch_size="train_batch_size", optimizer="optimizer_type", scheduler="lr_scheduler",
+               model="pretrained_model_name_or_path", image_dir="train_data_dir", repeats="dataset_repeats")
 
 
 def defaults():
-    return dict(engine="anima", model_ref="", model="", vae_ref="", vae="",
-                qwen3_ref="", qwen3="", data_ref="", image_dir=".", output_name="my_lora",
-                resolution=768, repeats=1, epochs=5, rank=16, alpha=16, learning_rate=1e-4,
-                batch_size=1, optimizer="AdamW", scheduler="constant", seed=42,
+    return dict(engine="anima", model_ref="", pretrained_model_name_or_path="", vae_ref="", vae="",
+                qwen3_ref="", qwen3="", data_ref="", train_data_dir=".", output_name="my_lora",
+                resolution=768, dataset_repeats=1, max_train_epochs=5, network_dim=16, network_alpha=16,
+                learning_rate=1e-4, train_batch_size=1, optimizer_type="AdamW", lr_scheduler="constant", seed=42,
                 use_pack=False, timeout_minutes=120, num_gpus=2, height=0, internet=False, advanced={},
                 data_groups=[], data_zip=False, checkpoint_sync=True)
 
 
-def normalize(cfg):
+def migrate_config(cfg):
     if not isinstance(cfg, dict):
         raise ValueError("训练配置必须为对象")
+    result = cfg.copy()
+    for old, key in ALIASES.items():
+        if old in result:
+            if key in result and result[key] != result[old]:
+                raise ValueError(f"训练参数冲突：{old} 与 {key}")
+            result[key] = result.pop(old)
+    return result
+
+
+def normalize(cfg):
+    cfg = migrate_config(cfg)
     base = defaults()
     if cfg.keys() - base.keys():
         raise ValueError("未识别的训练参数：" + ", ".join(sorted(cfg.keys() - base.keys())))
@@ -54,8 +68,8 @@ def normalize(cfg):
         raise ValueError("环境来源和网络选项必须是布尔值")
     if not re.fullmatch(r"[\w-]{1,64}", c["output_name"]):
         raise ValueError("输出名限 1–64 个字母、数字、汉字、短横线或下划线")
-    bounds = {"resolution": (256, 2048), "repeats": (1, 1000), "epochs": (1, 1000),
-              "rank": (1, 512), "alpha": (1, 512), "batch_size": (1, 32),
+    bounds = {"resolution": (256, 2048), "dataset_repeats": (1, 1000), "max_train_epochs": (1, 1000),
+              "network_dim": (1, 512), "network_alpha": (1, 512), "train_batch_size": (1, 32),
               "num_gpus": (1, 2), "height": (0, 2048), "timeout_minutes": (1, 720), "seed": (0, 2**32 - 1)}
     for key, (lo, hi) in bounds.items():
         if type(c[key]) is not int or not lo <= c[key] <= hi:
@@ -68,10 +82,10 @@ def normalize(cfg):
     for key in ("model_ref", "vae_ref", "qwen3_ref", "data_ref"):
         if c[key] and not re.fullmatch(r"[\w-]+/[\w-]+", c[key], re.ASCII):
             raise ValueError(f"{key} 应为 owner/slug")
-    c["image_dir"] = c["image_dir"] or "."
+    c["train_data_dir"] = c["train_data_dir"] or "."
     if type(c["data_zip"]) is not bool or not isinstance(c["data_groups"], list):
         raise ValueError("训练目录配置无效")
-    if c["data_zip"] and (not c["image_dir"].lower().endswith(".zip") or c["data_groups"]):
+    if c["data_zip"] and (not c["train_data_dir"].lower().endswith(".zip") or c["data_groups"]):
         raise ValueError("请重新选择 ZIP 文件")
     seen = set()
     for g in c["data_groups"]:
@@ -82,13 +96,13 @@ def normalize(cfg):
                 or type(g["repeats"]) is not int or repeat_prefix(g["name"]) != g["repeats"]):
             raise ValueError("训练子目录或重复次数无效，请重新选择数据集")
         seen.add(g["name"])
-    for key in ("model", "vae", "qwen3", "image_dir"):
+    for key in ("pretrained_model_name_or_path", "vae", "qwen3", "train_data_dir"):
         value = c[key]
-        if not value or value == "." and key in ("image_dir", "qwen3"):
+        if not value or value == "." and key in ("train_data_dir", "qwen3"):
             continue
         if ":" in value or "\\" in value or any(p in ("", ".", "..") for p in value.split("/")):
             raise ValueError(f"{key} 应为数据集内的相对路径")
-        if key in ("model", "vae") and not value.lower().endswith(".safetensors"):
+        if key in ("pretrained_model_name_or_path", "vae") and not value.lower().endswith(".safetensors"):
             raise ValueError(f"{key} 应为 .safetensors 文件")
     if c["engine"] == "sdxl":
         c["qwen3"] = c["qwen3_ref"] = ""
@@ -97,8 +111,8 @@ def normalize(cfg):
 
 
 def _inputs(c):
-    refs = {"IMAGE_DIR": (c["data_ref"], c["image_dir"]),
-            "MODEL": (c["model_ref"], c["model"])}
+    refs = {"IMAGE_DIR": (c["data_ref"], c["train_data_dir"]),
+            "MODEL": (c["model_ref"], c["pretrained_model_name_or_path"])}
     if c["vae"] or c["engine"] == "anima":
         refs["VAE"] = (c["vae_ref"] or c["model_ref"], c["vae"])
     if c["engine"] == "anima":
@@ -139,11 +153,11 @@ def preview(cfg):
     if c["data_zip"]:
         dataset = dataset.partition("[[datasets.subsets]]")[0] + "\n# ZIP 在云端解压后，按各图片目录生成 subsets 并读取目录重复次数。"
     settings = plan["settings"]
-    duration = f"{settings['max_train_steps']} 步" if "max_train_steps" in settings else f"{c['epochs']} 轮"
+    duration = f"{settings['max_train_steps']} 步" if "max_train_steps" in settings else f"{c['max_train_epochs']} 轮"
     return dict(cfg=c, missing=missing, toml=train, dataset_toml=dataset, prompt=plan["prompt"],
                 internet=_internet(c), stage=plan["stage"], sources=sorted({r for r, _ in _inputs(c).values() if r}),
                 summary=f"{c['engine'].upper()} · T4 × {c['num_gpus']} · {c['resolution']}×{c['height'] or c['resolution']} · "
-                        f"Rank {c['rank']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
+                        f"Rank {c['network_dim']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
 
 
 def _check_sources(c):
@@ -221,15 +235,17 @@ def _checkpoint_ref(c, ref):
     return ref + "-ckpt" if c["checkpoint_sync"] else None
 
 
-def _generate(c, ref):
+def _generate(c, ref, *, count=None, timeout_seconds=None):
     nb = nbformat.read(ROOT / "cloud/training.ipynb", as_version=4)
     cells = {cell.id: cell for cell in nb.cells}
     inputs = _inputs(c)
-    values = {name.upper(): c[name] for name in (
-        "engine", "output_name", "resolution", "repeats", "epochs", "rank", "learning_rate", "batch_size")}
+    values = dict(ENGINE=c["engine"], OUTPUT_NAME=c["output_name"], RESOLUTION=c["resolution"],
+                  REPEATS=c["dataset_repeats"], EPOCHS=c["max_train_epochs"], RANK=c["network_dim"],
+                  LEARNING_RATE=c["learning_rate"], BATCH_SIZE=c["train_batch_size"])
     plan = _plan(c)
     values.update(RUN_TRAINING=True, NUM_GPUS=c["num_gpus"], INPUTS=inputs, PLAN=plan,
-                  CHECKPOINT_REF=_checkpoint_ref(c, ref))
+                  CHECKPOINT_REF=_checkpoint_ref(c, ref), STUDIO_CONFIG=c, STUDIO_COUNT=count,
+                  STUDIO_TIMEOUT_SECONDS=timeout_seconds)
     cells["parameters"].source = "".join(f"{k} = {v!r}\n" for k, v in values.items()) + "SETTINGS = PLAN['settings']\n" + _RESOLVE
     cells["overview"].source = (
         "# LoRA Scripts Next · 私密训练任务\n\n由本地工作台生成。重新运行会使用 GPU 配额并启动训练。")
@@ -287,6 +303,8 @@ def list_jobs():
     for path in JOBS.glob("*/job.json"):
         job = json.loads(path.read_text(encoding="utf-8"))
         if job["ref"] == f"{owner}/{path.parent.name}" and job["ref"] != original:
+            if job.get("cfg"):
+                job["cfg"] = migrate_config(job["cfg"])
             records.append(job)
     if original.startswith(owner + "/"):
         records.append(dict(ref=original, name="LoRA Scripts Next · 原始 Notebook", engine="check",
@@ -345,7 +363,7 @@ def submit(cfg):
         now = datetime.now(timezone.utc)
         slug = f"lora-{c['engine']}-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(6)}"
         ref = f"{_user()}/{slug}"
-        nb, meta = _generate(c, ref)
+        nb, meta = _generate(c, ref, count=count, timeout_seconds=timeout)
         folder = JOBS / slug
         folder.mkdir(parents=True)
         nbformat.write(nb, folder / meta["code_file"])

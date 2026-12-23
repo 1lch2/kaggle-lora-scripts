@@ -7,6 +7,15 @@ def toml(values):
     return "".join(f"{k} = {json.dumps(v, ensure_ascii=False, allow_nan=False)}\n" for k, v in values.items())
 
 
+STUDIO_PREFIX = "# LoRA Studio: "
+
+
+def studio_comment(cfg, settings):
+    # Keep launch settings and UI-only choices invisible to sd-scripts.
+    extra = {k: v for k, v in cfg.items() if k not in settings or settings[k] != v}
+    return STUDIO_PREFIX + json.dumps(extra, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
+
+
 def render_files(plan, paths, output):
     folder = PurePosixPath(str(output).replace("\\", "/"))
     settings = dict(plan["settings"], pretrained_model_name_or_path=paths["MODEL"],

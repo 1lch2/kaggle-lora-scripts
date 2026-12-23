@@ -45,6 +45,8 @@ def prepare_run(folder):
             prompts = random.choice([p for p in prompts.splitlines() if p.strip() and not p.startswith("#")])
         (folder / "sample-prompts.txt").write_text(prompts + "\n", encoding="utf8")
     train, data = render_files(PLAN, paths, folder)
+    if "STUDIO_CONFIG" in globals():
+        train += studio_comment(STUDIO_CONFIG, PLAN["settings"])
     (folder / "dataset.toml").write_text(data, encoding="utf8")
     path = folder / "train.toml"
     path.write_text(train, encoding="utf8")

@@ -68,6 +68,7 @@ const dialog = $('#dialog'),
 const form = $('#training-form'),
   fields = form.elements
 let defaultCfg,
+  aliases,
   account,
   draftKey,
   quota,
@@ -78,13 +79,13 @@ let defaultCfg,
   toastTimer
 const titles = { train: '训练配置', data: '训练集', model: '模型库', jobs: '任务记录', tensorboard: 'TensorBoard', env: '运行环境' }
 const slots = { data: '训练集', model: '底模', vae: 'VAE', qwen3: 'Qwen3 文本编码器' }
-const slotPaths = { data: 'image_dir', model: 'model', vae: 'vae', qwen3: 'qwen3' }
+const slotPaths = { data: 'train_data_dir', model: 'pretrained_model_name_or_path', vae: 'vae', qwen3: 'qwen3' }
 const slotRef = (key) => cfg[key + '_ref'] || (['vae', 'qwen3'].includes(key) ? cfg.model_ref : '')
-async function api(route, data) {
+async function api(route, data, signal) {
   const res = await fetch(
     '/api/' + route,
     data === undefined
-      ? {}
+      ? { signal }
       : {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -198,8 +199,17 @@ function cacheDraft() {
   localStorage.setItem(draftKey, JSON.stringify({ cfg, imageCount, engineDrafts }))
   $('#draft').innerHTML = icon('check') + '草稿已保存'
 }
+function migrateConfig(data) {
+  const result = { ...data }
+  for (const [old, key] of Object.entries(aliases)) {
+    if (!Object.hasOwn(result, old)) continue
+    if (!Object.hasOwn(result, key)) result[key] = result[old]
+    delete result[old]
+  }
+  return result
+}
 function applyConfig(data, count = 0) {
-  cfg = { ...defaultCfg, ...data, advanced: { ...data?.advanced } }
+  cfg = { ...defaultCfg, ...migrateConfig(data), advanced: { ...data?.advanced } }
   imageCount = count
   engineDrafts = {}
   $('#parameter-query').value = ''
@@ -229,19 +239,19 @@ function takeConfig() {
   return cfg
 }
 async function recount() {
-  const { data_ref: ref, image_dir: dir } = cfg
+  const { data_ref: ref, train_data_dir: dir } = cfg
   if (!ref) return
   const current = cfg
   try {
     const {choices} = await trainingInputs(ref)
-    if (current !== cfg || ref !== cfg.data_ref || dir !== cfg.image_dir) return
+    if (current !== cfg || ref !== cfg.data_ref || dir !== cfg.train_data_dir) return
     const item = choices.find(i => i.path === dir && !!i.groups === !!cfg.data_groups.length && !!i.archive === cfg.data_zip)
     imageCount = item?.count || 0
     if (item?.groups) cfg.data_groups = item.groups
     renderSlots()
     summary()
   } catch {
-    if (current === cfg && ref === cfg.data_ref && dir === cfg.image_dir) {
+    if (current === cfg && ref === cfg.data_ref && dir === cfg.train_data_dir) {
       imageCount = 0
       summary()
     }
@@ -283,7 +293,7 @@ function renderSlots() {
     if (title) $('.bare', el).onclick = () => setAsset(key, '', key === 'data' ? '.' : '')
   }
   const grouped = cfg.data_groups.length > 0
-  fields.namedItem('repeats').disabled = grouped
+  fields.namedItem('dataset_repeats').disabled = grouped
   $('#repeat-label').textContent = grouped ? '重复次数 · 按目录' : cfg.data_zip ? '重复次数 · 无前缀时' : '重复次数 · Repeats'
   const info = $('#data-layout')
   info.hidden = !grouped && !cfg.data_zip
@@ -302,13 +312,13 @@ function renderSlots() {
 function weightedSamples() {
   return cfg.data_groups.length
     ? cfg.data_groups.reduce((total, g) => total + g.count * g.repeats, 0)
-    : imageCount * cfg.repeats
+    : imageCount * cfg.dataset_repeats
 }
 function summary() {
   const p = parameterValues
-  const batch = cfg.batch_size * cfg.num_gpus * (p.gradient_accumulation_steps || 1)
+  const batch = cfg.train_batch_size * cfg.num_gpus * (p.gradient_accumulation_steps || 1)
   const fixed = p.ui_custom_params?.match(/^\s*max_train_steps\s*=\s*(\d+)/m)
-  const steps = fixed ? Number(fixed[1]) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.epochs
+  const steps = fixed ? Number(fixed[1]) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.max_train_epochs
   const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
   $('#summary').innerHTML = pairs({
     训练方式: (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
@@ -330,8 +340,8 @@ function summary() {
   net.checked = net.disabled || cfg.internet
   $('#network-hint').textContent = cfg.checkpoint_sync ? '同步中途权重需要联网' : !cfg.use_pack ? '在线安装需要联网' : cfg.engine === 'sdxl' ? '联网获取 SDXL 分词器' : cfg.internet ? '允许云端任务访问网络' : '从私有 Dataset 离线运行'
   const hints = []
-  if (cfg.optimizer.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
-  if (cfg.optimizer === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
+  if (cfg.optimizer_type.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
+  if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
   if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
   if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
   if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
@@ -356,15 +366,15 @@ $('#restore').onclick = () => {
     'advanced',
     'height',
     'resolution',
-    'epochs',
-    'rank',
-    'alpha',
+    'max_train_epochs',
+    'network_dim',
+    'network_alpha',
     'learning_rate',
-    'repeats',
+    'dataset_repeats',
     'seed',
-    'batch_size',
-    'scheduler',
-    'optimizer',
+    'train_batch_size',
+    'lr_scheduler',
+    'optimizer_type',
   ]
   applyConfig({ ...cfg, ...Object.fromEntries(keys.map((k) => [k, defaultCfg[k]])) }, imageCount)
   cacheDraft()
@@ -402,6 +412,8 @@ form.onsubmit = async (e) => {
         '确认提交训练',
         async () => {
           const saved = await api('submit', { cfg: c, confirm: 'T4' })
+          historyItems = [saved, ...historyItems.filter(job => job.ref !== saved.ref)]
+          renderRecent()
           dialog.close()
           location.hash = 'jobs'
           toast('已提交 ' + saved.ref)
@@ -429,16 +441,18 @@ async function presets() {
     '预设管理',
     `<div class="block"><div class="path-row"><label>预设名称<input id="preset-name" placeholder="例如 Anima 人物训练" maxlength="48" autofocus></label>${btn('save-preset', '保存当前配置', 'save', 'primary')}</div>
     <div>${names.length ? names.map((n, i) => `<div class="line row"><strong>${esc(n)}</strong><div class="actions">${btn('load' + i, '载入')}<button class="icon danger" id="del${i}" aria-label="删除预设 ${esc(n)}">${icon('trash')}</button></div></div>`).join('') : '<p class="muted">暂无本地预设</p>'}</div>
-    <div class="notice">导入与导出使用本工作台的 TOML 预设格式，包含全部训练参数和 Kaggle 资源路径。</div></div>`,
+    <div class="notice">预设使用 sd-scripts TOML 格式，工作台设置保存在注释中。跨机器使用时请核对模型和训练集路径。</div></div>`,
     '<input id="import-file" type="file" accept=".toml" hidden>' +
       btn('import', '导入 TOML', 'upload') +
       btn('export', '导出当前预设', 'download'),
   )
+  const presetInput = $('#preset-name')
   const apply = (data) => {
+    if (!dialog.open || !presetInput.isConnected) return
     applyConfig(data)
     cacheDraft()
     dialog.close()
-    toast('已载入预设')
+    toast(cfg.data_ref ? '已载入预设' : '已载入预设，请选择训练集并核对分辨率')
     recount()
   }
   names.forEach((name, i) => {
@@ -455,7 +469,7 @@ async function presets() {
       )
   })
   action('#save-preset', async () => {
-    const name = $('#preset-name').value.trim()
+    const name = presetInput.value.trim()
     const save = async (overwrite) => {
       await api('presets', { action: 'save', name, cfg: takeConfig(), overwrite })
       dialog.close()
@@ -523,8 +537,9 @@ async function init() {
     const boot = await api('config')
     account = boot.username || '未登录'
     defaultCfg = boot.defaults
+    aliases = boot.aliases
     schemas = boot.schemas
-    remoteWeights = boot.weights
+    remoteWeights = migrateConfig(boot.weights)
     $('#username').textContent = account
     draftKey = 'lora.studio.' + account
     const draft = JSON.parse(localStorage.getItem(draftKey) || '{}')
@@ -532,12 +547,13 @@ async function init() {
     if (draft.cfg && !Object.hasOwn(draft.cfg, 'checkpoint_sync') && cfg.checkpoint_sync)
       toast('已恢复旧草稿。新增的「同步中途权重」默认开启，需要联网，可在运行计划中关闭。')
     engineDrafts = draft.engineDrafts || {}
+    for (const engine of Object.keys(engineDrafts)) engineDrafts[engine] = migrateConfig(engineDrafts[engine])
     recount()
     window.addEventListener('hashchange', route)
     route()
     refreshQuota()
     refreshEnvironment()
-    refreshJobs()
+    refreshJobs({ sync: true })
   } catch (e) {
     error(e)
   }

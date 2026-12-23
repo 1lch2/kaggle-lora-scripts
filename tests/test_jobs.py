@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import env_pack
 import jobs
+import presets
 from cloud.checkpoint_publish import checkpoint_publisher
 
 
@@ -38,10 +39,24 @@ class JobChecks(TestCase):
         self.enterContext(patch.dict(sys.modules, {
             "kaggle": SimpleNamespace(api=self.api), "assets": SimpleNamespace(source_files=dataset)}))
         self.enterContext(patch.object(jobs, "JOBS", self.base / "jobs"))
-        self.cfg = jobs.defaults() | dict(use_pack=False, data_ref="me/photos", image_dir="char",
-            model_ref="me/weights", model="model.safetensors", vae="vae.safetensors",
+        self.cfg = jobs.defaults() | dict(use_pack=False, data_ref="me/photos", train_data_dir="char",
+            model_ref="me/weights", pretrained_model_name_or_path="model.safetensors", vae="vae.safetensors",
             qwen3_ref="me/text", qwen3="qwen.safetensors", output_name="角色_1",
-            batch_size=3, alpha=12, optimizer="AdamW8bit", scheduler="cosine", seed=0)
+            train_batch_size=3, network_alpha=12, optimizer_type="AdamW8bit", lr_scheduler="cosine", seed=0)
+
+    def test_legacy_preset_and_job_match_current_submission(self):
+        old = dict(data_ref="me/photos", image_dir="char", model_ref="me/weights", model="model.safetensors",
+                   vae="vae.safetensors", qwen3_ref="me/text", qwen3="qwen.safetensors", output_name="角色_1",
+                   rank=16, alpha=12, repeats=1, epochs=5, batch_size=3, optimizer="AdamW8bit",
+                   scheduler="cosine", seed=0)
+        self.assertEqual(jobs.normalize(old), self.cfg)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            jobs.normalize(old | {"network_dim": 32})
+        legacy = {k: v for k, v in self.cfg.items() if k not in jobs.ALIASES.values()} | old
+        jobs._save(dict(ref="me/legacy", engine="anima", version=1, cfg=legacy, state="RUNNING", created=""))
+        with self.assertRaisesRegex(ValueError, "同一配置"):
+            jobs.submit(self.cfg)
+        self.api.kernels_push.assert_not_called()
 
     def test_repeat_folders_and_wrapped_zip(self):
         names = ["外层/" + g + "/1." + ext for g in ("1_low", "3_high") for ext in ("png", "txt")]
@@ -70,8 +85,8 @@ class JobChecks(TestCase):
         self.enterContext(patch("tempfile.tempdir", str(self.base)))
         for zipped in (False, True):
             cfg = jobs.normalize(self.cfg | dict(
-                image_dir="data.zip" if zipped else choice["path"], data_zip=zipped,
-                data_groups=[] if zipped else choice["groups"], repeats=9,
+                train_data_dir="data.zip" if zipped else choice["path"], data_zip=zipped,
+                data_groups=[] if zipped else choice["groups"], dataset_repeats=9,
                 advanced={"cache_latents": True, "cache_latents_to_disk": True}))
             self.assertEqual(jobs._check_sources(cfg), 0 if zipped else 2)
             cells = {c.id:c.source for c in jobs._generate(cfg, "me/repeats")[0].cells}
@@ -88,7 +103,7 @@ class JobChecks(TestCase):
                 self.assertTrue((Path(g["image_dir"]) / "1.txt").exists())
         names.remove("外层/3_high/1.txt")
         with self.assertRaisesRegex(ValueError, "缺少标签"):
-            jobs._check_sources(self.cfg | dict(image_dir=choice["path"], data_groups=choice["groups"]))
+            jobs._check_sources(self.cfg | dict(train_data_dir=choice["path"], data_groups=choice["groups"]))
 
     def test_tensorboard_metrics_live_and_completed(self):
         data = ['LORA_TB {"step":2,"values":{"loss":0.3,"bad":NaN}}',
@@ -112,7 +127,7 @@ class JobChecks(TestCase):
             with self.subTest(engine=engine):
                 plan = jobs.preview(self.cfg | {"engine": engine, "use_pack": engine == "anima"})
                 cfg = plan["cfg"]
-                nb, meta = jobs._generate(cfg, "me/test-job")
+                nb, meta = jobs._generate(cfg, "me/test-job", count=1, timeout_seconds=3600)
                 self.assertTrue(meta["is_private"] and meta["enable_gpu"])
                 expected_sources = {r for r, _ in jobs._inputs(cfg).values()}
                 if cfg["use_pack"]:
@@ -138,6 +153,9 @@ class JobChecks(TestCase):
                 scope = {}
                 exec(cells["parameters"].replace('"/kaggle/input"', repr(str(root))), scope)
                 self.assertIs(scope["RUN_TRAINING"], True)
+                self.assertEqual(scope["STUDIO_CONFIG"], cfg)
+                self.assertEqual(scope["STUDIO_COUNT"], 1)
+                self.assertEqual(scope["STUDIO_TIMEOUT_SECONDS"], 3600)
                 exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
                 # Execute only config creation. No subprocess invocation or training.
                 prepare, launch = cells["train"].split("\nif RUN_TRAINING:", 1)
@@ -145,6 +163,7 @@ class JobChecks(TestCase):
                 exec(prepare, scope)
                 scope["PRECISION"] = "fp16"
                 path = scope["prepare_run"](root)
+                self.assertEqual(presets.loads(path.read_text(encoding="utf-8")), cfg)
                 train = tomllib.loads(path.read_text(encoding="utf-8"))
                 data = tomllib.loads((root / "dataset.toml").read_text(encoding="utf-8"))
                 expected = tomllib.loads(plan["toml"])
@@ -159,11 +178,11 @@ class JobChecks(TestCase):
 
     def test_partial_presets_and_preflight_rejections(self):
         self.assertTrue(jobs.preview({})["missing"])
-        for invalid in ({"model": "../x.safetensors"}, {"image_dir": "/tmp"},
-                        {"use_pack": "false"}, {"epochs": True}, {"batch_size": 0},
-                        {"scheduler": "__import__"}, {"data_ref": "me/a/b"},
-                        {"seed": 2**32}, {"learning_rate": float("nan")}, {"model": ""},
-                        {"model": "not-present.safetensors"}, {"image_dir": "."},
+        for invalid in ({"pretrained_model_name_or_path": "../x.safetensors"}, {"train_data_dir": "/tmp"},
+                        {"use_pack": "false"}, {"max_train_epochs": True}, {"train_batch_size": 0},
+                        {"lr_scheduler": "__import__"}, {"data_ref": "me/a/b"},
+                        {"seed": 2**32}, {"learning_rate": float("nan")}, {"pretrained_model_name_or_path": ""},
+                        {"pretrained_model_name_or_path": "not-present.safetensors"}, {"train_data_dir": "."},
                         {"output_name": "x\nraise Exception()"}):
             with self.subTest(invalid), self.assertRaises(ValueError):
                 jobs.submit(self.cfg | invalid)
@@ -183,7 +202,7 @@ class JobChecks(TestCase):
                          save_every_n_epochs="", save_every_n_steps=25, cache_latents_to_disk=True,
                          prefer_json_caption=True, optimizer_args_custom=["weight_decay=0.1"],
                          ui_custom_params="max_grad_norm = 0.5", caption_tag_dropout_rate=0)
-                c = self.cfg | dict(num_gpus=n, height=1024, advanced=a, optimizer="Prodigy", use_pack=True,
+                c = self.cfg | dict(num_gpus=n, height=1024, advanced=a, optimizer_type="Prodigy", use_pack=True,
                                     checkpoint_sync=False)
                 plan = jobs.preview(c)
                 nb, meta = jobs._generate(c, "me/test-job")

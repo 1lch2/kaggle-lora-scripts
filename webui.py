@@ -4,14 +4,12 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
 import webbrowser
 from datetime import timezone
 from pathlib import Path
 from threading import Lock
 from urllib.request import ProxyHandler, build_opener
 
-import tomli_w
 from flask import Flask, Response, abort, jsonify, request
 from kaggle import api
 from requests import RequestException
@@ -21,6 +19,8 @@ from werkzeug.exceptions import HTTPException
 import assets
 import env_pack
 import jobs
+import job_sync
+import presets
 import training
 from cloud.data_layout import training_choices
 
@@ -93,7 +93,8 @@ def config():
     local = ROOT / ".local/anima-weights.json"
     if local.is_file():
         weights = json.loads(local.read_text(encoding="utf8")).get(username, {})
-    return dict(defaults=jobs.defaults(), username=username, weights=weights, schemas=training.SCHEMAS)
+    return dict(defaults=jobs.defaults(), username=username, weights=weights, schemas=training.SCHEMAS,
+                aliases=jobs.ALIASES)
 
 
 @app.get("/api/quota")
@@ -206,7 +207,7 @@ def preset_path(name):
 
 
 @app.get("/api/presets")
-def presets():
+def list_presets():
     return jsonify(sorted(p.stem for p in PRESETS.glob("*.toml")))
 
 
@@ -215,17 +216,17 @@ def preset_action():
     data = request.json
     action = data["action"]
     if action == "import":
-        return jobs.normalize(tomllib.loads(data["text"].lstrip("\ufeff")))
+        return presets.loads(data["text"])
     if action == "export":
-        return dict(text=tomli_w.dumps(jobs.normalize(data["cfg"])))
+        return dict(text=presets.dumps(data["cfg"]))
     path = preset_path(data["name"])
     with preset_lock:
         if action == "load":
-            return jobs.normalize(tomllib.loads(path.read_text(encoding="utf-8")))
+            return presets.loads(path.read_text(encoding="utf-8"))
         if action == "save":
             if path.exists() and not data.get("overwrite"):
                 return jsonify(error="同名预设已存在，确认覆盖后再保存"), 409
-            text = tomli_w.dumps(jobs.normalize(data["cfg"]))
+            text = presets.dumps(data["cfg"])
             PRESETS.mkdir(parents=True, exist_ok=True)
             temp = path.with_suffix(".tmp")
             temp.write_text(text, encoding="utf-8")
@@ -251,6 +252,8 @@ def submit():
 
 @app.get("/api/jobs")
 def history():
+    if request.args.get("sync") == "1":
+        return jsonify(job_sync.sync())
     return jsonify(jobs.list_jobs())
 
 

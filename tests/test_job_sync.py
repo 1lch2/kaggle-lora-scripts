@@ -1,0 +1,85 @@
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+import job_sync
+import jobs
+
+
+REF = "me/lora-anima-20261221-144403-012345abcdef"
+
+
+def notebook(ref=REF, **extra):
+    values = dict(ENGINE="anima", OUTPUT_NAME="sample", RUN_TRAINING=True,
+                  INPUTS={"IMAGE_DIR": ("me/images", "."), "MODEL": ("me/models", "m.safetensors")},
+                  PLAN={"settings": {}}, **extra)
+    source = [f"{k} = {v!r}\n" for k, v in values.items()] + ["SETTINGS = PLAN['settings']\n"]
+    cell = dict(id="parameters", cell_type="code", source=source)
+    return SimpleNamespace(metadata=SimpleNamespace(ref=ref, is_private=True),
+                           blob=SimpleNamespace(source=json.dumps(dict(cells=[cell]))))
+
+
+class JobSyncChecks(TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(jobs, "JOBS", base / "jobs"))
+        self.enterContext(patch.object(jobs, "TEMPLATE", base / "template"))
+        self.api = MagicMock()
+        self.api.get_config_value.return_value = "me"
+        self.enterContext(patch.dict(sys.modules, {"kaggle": SimpleNamespace(api=self.api)}))
+        self.get = self.api.build_kaggle_client.return_value.__enter__.return_value.kernels.kernels_api_client.get_kernel
+        self.row = SimpleNamespace(ref=REF, is_private=False, current_version_number=0)
+        self.api.kernels_list.return_value = [self.row]
+
+    def test_paginated_discovery_keeps_pinned_version_and_local_failures(self):
+        existing = REF.replace("144403", "144401")
+        jobs._save(dict(ref=existing, version=3, rejected=True, state="ERROR", created=""))
+        first = [SimpleNamespace(ref=f"me/other-{i}") for i in range(98)]
+        first += [SimpleNamespace(ref=REF.replace("me/", "other/")), SimpleNamespace(ref=existing)]
+        self.api.kernels_list.side_effect = [first, [self.row], [self.row]]
+        self.get.return_value = notebook()
+        result = job_sync.sync()
+        self.assertFalse(result["warning"])
+        job, original = result["jobs"]
+        self.assertEqual((original["version"], original["rejected"]), (3, True))
+        self.assertEqual((job["created"], job["name"]), ("2026-12-21T14:44:03+00:00", "sample"))
+        self.assertNotIn("cfg", job)
+        self.assertNotIn("checkpoint_ref", job)
+        self.assertEqual(jobs._version(jobs._lookup(REF)), REF + "/1")
+        self.assertEqual(self.get.call_args.args[0].version_label, "v1")
+        self.api.kernels_list.assert_called_with(mine=True, page=2, page_size=100)
+        self.assertEqual(job_sync.sync(), result)
+        self.get.assert_called_once()
+
+    def test_config_restore_and_offline_cache(self):
+        cfg = jobs.defaults() | dict(output_name="sample", checkpoint_sync=True)
+        nb, _ = jobs._generate(cfg, REF, count=8, timeout_seconds=7200)
+        self.get.return_value = SimpleNamespace(metadata=SimpleNamespace(ref=REF, is_private=True),
+                                                blob=SimpleNamespace(source=json.dumps(nb)))
+        result = job_sync.sync()
+        self.assertFalse(result["warning"])
+        job, = result["jobs"]
+        self.assertEqual((job["cfg"], job["count"], job["timeout_seconds"]), (cfg, 8, 7200))
+        self.assertEqual(job["checkpoint_ref"], REF + "-ckpt")
+        self.api.kernels_list.side_effect = ConnectionError()
+        offline = job_sync.sync()
+        self.assertTrue(offline["warning"])
+        self.assertEqual(offline["jobs"], [job])
+
+    def test_untrusted_source_is_not_executed_and_other_jobs_still_sync(self):
+        bad_ref = REF.replace("144403", "144402")
+        marker = jobs.JOBS.parent / "executed"
+        invalid = notebook(bad_ref)
+        invalid.blob.source = invalid.blob.source.replace("'sample'", f"open({marker.as_posix()!r}, 'w')")
+        self.api.kernels_list.return_value = [SimpleNamespace(ref=bad_ref), self.row]
+        self.get.side_effect = [invalid, notebook(CHECKPOINT_REF="other/run-ckpt")]
+        result = job_sync.sync()
+        self.assertFalse(marker.exists())
+        self.assertTrue(result["warning"])
+        job, = result["jobs"]
+        self.assertEqual(job["ref"], REF)
+        self.assertNotIn("checkpoint_ref", job)

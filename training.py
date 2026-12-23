@@ -6,9 +6,8 @@ import re
 import tomllib
 
 SCHEMAS = json.loads(Path(__file__).with_name("training_schema.json").read_text(encoding="utf8"))
-BASIC = dict(network_dim="rank", network_alpha="alpha", train_batch_size="batch_size",
-             max_train_epochs="epochs", optimizer_type="optimizer", lr_scheduler="scheduler",
-             learning_rate="learning_rate", seed="seed", resolution="resolution")
+BASIC = ("network_dim", "network_alpha", "train_batch_size", "max_train_epochs",
+         "optimizer_type", "lr_scheduler", "learning_rate", "seed", "resolution")
 MANAGED = set(BASIC) | {"model_train_type", "pretrained_model_name_or_path", "vae", "qwen3",
                        "output_name", "train_data_dir"}
 PATHS = {"network_weights", "llm_adapter_path", "resume", "reg_data_dir", "t5_tokenizer_path", "prompt_file"}
@@ -113,7 +112,7 @@ def active(c):
     allowed = {f["key"] for f in schema if not any(f.get(k) for k in ("managed", "hidden", "disabled"))}
     if not isinstance(supplied, dict) or supplied.keys() - allowed:
         raise ValueError("高级参数含未识别或不可修改的字段，请检查预设")
-    values = {k: c[v] for k, v in BASIC.items()}
+    values = {k: c[k] for k in BASIC}
     values["model_train_type"] = c["engine"] + "-lora"
     result = {}
     for f in schema:
@@ -160,7 +159,7 @@ def check(c, a):
     require(a.get("vae_chunk_size", 0) % 2 == 0, "VAE 分块大小必须是偶数")
     require(not a.get("sdpa") or not a.get("xformers"), "SDPA 与 xformers 只能启用一个")
     require(a.get("attn_mode") != "xformers" or a.get("split_attn"), "Anima 使用 xformers 需要开启拆分 attention")
-    require(a.get("tlora_min_rank", 0) <= c["rank"], "T-LoRA 最小维度不能超过 Rank")
+    require(a.get("tlora_min_rank", 0) <= c["network_dim"], "T-LoRA 最小维度不能超过 Rank")
     require(not a.get("dim_from_weights") or a.get("network_weights"), "自动推断 Rank 需要指定已有权重")
     require(not a.get("enable_block_weights") or a.get("network_module") == "networks.lora", "分层学习率仅适用于 networks.lora")
     if a.get("enable_bucket"):
@@ -219,11 +218,11 @@ def compile_options(c):
     check(c, a)
     anima = c["engine"] == "anima"
     dataset = {k: v for k, v in a.items() if k in DATA}
-    dataset.update(batch_size=c["batch_size"], resolution=[c["resolution"], c["height"]] if c["height"] else c["resolution"])
+    dataset.update(batch_size=c["train_batch_size"], resolution=[c["resolution"], c["height"]] if c["height"] else c["resolution"])
     dataset.setdefault("max_bucket_reso", max(c["resolution"], c["height"]) * 2)
     subset = {k: v for k, v in a.items() if k in SUBSET}
-    subset["num_repeats"] = c["repeats"]
-    settings = {k: c[v] for k, v in BASIC.items() if k != "resolution"}
+    subset["num_repeats"] = c["dataset_repeats"]
+    settings = {k: c[k] for k in BASIC if k != "resolution"}
     settings["output_name"] = c["output_name"]
     controls = DATA | SUBSET | PATHS | {"output_dir", "logging_dir", "prefer_json_caption", "enable_preview",
         "enable_base_weight", "base_weights", "base_weights_multiplier", "enable_block_weights", "network_args_custom",
@@ -241,7 +240,7 @@ def compile_options(c):
             settings[k] = number(settings[k], k)
             if settings[k] < 0:
                 raise ValueError(f"{k} 不能为负数")
-    opt = c["optimizer"]
+    opt = c["optimizer_type"]
     optimizer_args = []
     if opt.startswith("DAdapt"):
         settings.update(learning_rate=1.0, unet_lr=1.0, text_encoder_lr=1.0)

@@ -48,7 +48,7 @@ function syncMetricJobs() {
   refresh.disabled = false
   if (!job) {
     $('#metrics-info').textContent = jobError || (loadingHistory || jobError === undefined ? '正在读取任务…' : '暂无训练任务')
-    refresh.onclick = () => refreshJobs(true)
+    refresh.onclick = () => refreshJobs({ sync: true, force: true })
     return
   }
   metricsRef = job.ref
