@@ -1,14 +1,26 @@
 """Offline local ZIP selection and staging tests. No uploads or Kaggle credentials."""
 import io
 from pathlib import Path
+import struct
 import sys
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
+from zlib import crc32
 
 from PIL import Image
+
+from cloud.data_layout import zip_entries
+
+
+def unicode_entry(original, name):
+    info = ZipInfo(original)
+    encoded = name.encode("utf-8")
+    # Info-ZIP Unicode Path (version 1) with the CRC of the original filename.
+    info.extra = struct.pack("<HHBI", 0x7075, 5 + len(encoded), 1, crc32(original.encode("ascii"))) + encoded
+    return info
 
 
 class ZipUploadTests(TestCase):
@@ -25,7 +37,7 @@ class ZipUploadTests(TestCase):
         buf = io.BytesIO()
         Image.new("RGB", (16, 16)).save(buf, "PNG")
         self.image = buf.getvalue()
-        self.path = self.root / "data.zip"
+        self.path = self.root / "训练样本.zip"
         with ZipFile(self.path, "w") as archive:
             for group in ("1_low", "2_medium", "3_high"):
                 archive.writestr(f"样本/{group}/1.png", self.image)
@@ -34,28 +46,45 @@ class ZipUploadTests(TestCase):
             archive.writestr("样本/extra.txt", "not selected")
             archive.writestr("样本/notes.pdf", "not selected")
 
-    def test_upload_selected_pairs_only(self):
+    def test_upload_original_zip_without_reading_members(self):
+        self.enterContext(patch.object(ZipFile, "__init__", side_effect=AssertionError("ZIP opened locally")))
         scan = self.assets.scan_local(str(self.path), "data")
-        self.assertEqual(scan["count"], 3)
+        self.assertEqual(scan["count"], 1)
         self.assertTrue(scan["archive"])
-        self.assertEqual(len(scan["warnings"]), 1)
-        selected = ["样本/1_low/1.png", "样本/3_high/1.png"]
-        self.assertEqual(scan["files"][0]["caption"], "1_low")
-        self.assertEqual(self.assets.preview(scan["token"], selected[0])[1], "image/jpeg")
-        self.assertFalse((self.root / "样本").exists())
+        self.assertEqual(scan["bytes"], self.path.stat().st_size)
+        self.assertEqual(scan["files"], [dict(path=self.path.name, name=self.path.name, bytes=scan["bytes"])])
+        with self.assertRaises(ValueError):
+            self.assets.preview(scan["token"], self.path.name)
+        with self.assertRaises(ValueError):
+            self.assets.upload(scan["token"], "my-data", "Example", ["样本/1_low/1.png"])
 
         def inspect(temp, **kwargs):
             self.assertFalse(kwargs["public"])
-            self.assertEqual({p.name for p in Path(temp).iterdir()}, {"dataset-metadata.json", "training.zip"})
-            with ZipFile(Path(temp) / "training.zip") as out:
-                self.assertEqual(set(out.namelist()), set(selected + ["样本/1_low/1.txt", "样本/3_high/1.txt"]))
-                self.assertEqual(out.read("样本/3_high/1.txt"), b"3_high")
-                self.assertEqual(out.read(selected[0]), self.image)
+            self.assertEqual({p.name for p in Path(temp).iterdir()}, {"dataset-metadata.json", self.path.name})
+            self.assertEqual((Path(temp) / self.path.name).read_bytes(), self.path.read_bytes())
             return self.api.dataset_create_new.return_value
 
         self.api.dataset_create_new.side_effect = inspect
-        self.assets.upload(scan["token"], "my-data", "Example", selected)
+        self.assets.upload(scan["token"], "my-data", "Example", [self.path.name])
         self.api.dataset_create_new.assert_called_once()
+
+    def test_unicode_path_extra_field(self):
+        with ZipFile(self.path, "w") as archive:
+            for suffix, data in (("", b""), ("1.png", self.image), ("1.txt", "caption")):
+                archive.writestr(unicode_entry("legacy/" + suffix, "样本/" + suffix), data)
+        with ZipFile(self.path) as archive:
+            files = zip_entries(archive)
+            self.assertEqual(set(files), {"样本/1.png", "样本/1.txt"})
+            self.assertEqual(archive.read(files["样本/1.txt"]), b"caption")
+
+    def test_unicode_path_cannot_hide_unsafe_or_duplicate_names(self):
+        for original, name in (("../1.png", "样本/1.png"), ("1.png", "../1.png"), ("1.png", "样本/2.png")):
+            with self.subTest(original=original, name=name):
+                with ZipFile(self.path, "w") as archive:
+                    archive.writestr("样本/2.png", self.image)
+                    archive.writestr(unicode_entry(original, name), self.image)
+                with ZipFile(self.path) as archive, self.assertRaisesRegex(ValueError, "ZIP 路径无效|ZIP 包含重名文件"):
+                    zip_entries(archive)
 
     def test_changed_or_unsafe_archive_is_rejected(self):
         token = self.assets.scan_local(str(self.path), "data")["token"]
@@ -63,8 +92,8 @@ class ZipUploadTests(TestCase):
             archive.writestr("../outside.png", self.image)
         with self.assertRaises(ValueError):
             self.assets.upload(token, "my-data", "Example")
-        with self.assertRaises(ValueError):
-            self.assets.scan_local(str(self.path), "data")
+        with ZipFile(self.path) as archive, self.assertRaisesRegex(ValueError, "ZIP 路径无效"):
+            zip_entries(archive)
         self.api.dataset_create_new.assert_not_called()
 
     def test_flat_folders_and_models(self):

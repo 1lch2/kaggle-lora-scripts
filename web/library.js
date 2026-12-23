@@ -30,7 +30,7 @@ function sourceRows(items, kind) {
 }
 function drawSources(container, items, select, kind) {
   if (!items.length) {
-    container.innerHTML = `<div class="empty">${icon('cloud')}<strong>还没有 Kaggle Dataset</strong><span>输入已有资源标识，或从本机上传${kind === 'data' ? '图文对' : '模型权重'}。</span></div>`
+    container.innerHTML = `<div class="empty">${icon('cloud')}<strong>还没有 Kaggle Dataset</strong><span>输入已有资源标识，或从本机上传${kind === 'data' ? 'ZIP 或图文对' : '模型权重'}。</span></div>`
     return
   }
   container.innerHTML = items
@@ -223,35 +223,40 @@ function libraryPage(kind) {
   $('#resources').innerHTML = `<div class="stack">
     <div class="resource-grid"><article class="block"><h2 data-icon>${icon('folder')}本地${titles[kind]}</h2>
     <label>本机路径<input id="local-path" placeholder="${data ? '粘贴训练集文件夹或 ZIP 路径' : '粘贴文件夹或 .safetensors 文件路径'}"></label>
-    <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', '扫描预览', 'images', 'primary')}</div>
-    <p class="muted">${data ? 'ZIP 保留 2_medium、3_high 等重复次数子目录。普通文件夹仍合并到根目录。只选择有同名 UTF-8 标签的图片。' : '扫描 .safetensors 权重，支持同时选择底模、VAE 和文本编码器。'} 扫描只读取本地文件。</p>
+    <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', data ? '准备上传' : '扫描预览', 'images', 'primary')}</div>
+    <p class="muted">${data ? 'ZIP 整包原样上传，由 Notebook 解压并读取重复次数目录。选择文件夹可预览并勾选有同名 UTF-8 标签的图片。确认后才会上传。' : '扫描 .safetensors 权重，支持同时选择底模、VAE 和文本编码器。扫描只读取本地文件。'}</p>
     </article><article>${remotePanel()}</article></div><div id="scanned"></div></div>`
   const input = $('#local-path')
   input.value = scans[kind]?.path || ''
+  function clearScan() {
+    delete scans[kind]
+    $('#scanned').replaceChildren()
+  }
+  input.oninput = clearScan
+  async function prepare() {
+    const path = input.value.trim()
+    if (!path) throw Error('请先选择本地路径')
+    const result = await api('scan', { path, kind })
+    if (!input.isConnected || input.value.trim() !== path) return
+    scans[kind] = { ...result, path }
+    if (page === kind) renderScan(kind)
+  }
   for (const mode of ['dir', 'file']) {
     action(
       '#' + mode,
       async () => {
         const result = await api('browse', { mode, kind })
-        if (result.path) {
+        if (result.path && input.isConnected) {
+          clearScan()
           input.value = result.path
           input.focus()
+          if (data && mode === 'file') await prepare()
         }
       },
       '等待选择…',
     )
   }
-  action(
-    '#scan',
-    async () => {
-      const path = input.value.trim()
-      if (!path) throw Error('请先选择本地路径')
-      const result = await api('scan', { path, kind })
-      scans[kind] = { ...result, path }
-      if (page === kind) renderScan(kind)
-    },
-    '正在扫描…',
-  )
+  action('#scan', prepare, data ? '正在准备…' : '正在扫描…')
   input.onkeydown = (e) => {
     if (e.key === 'Enter') $('#scan').click()
   }
@@ -267,11 +272,11 @@ function renderScan(kind) {
     .toLowerCase()
     .replace(/[^a-z0-9]/g, 'x')}`
   $('#scanned').innerHTML = `<article class="block">
-    <div class="row"><h2>扫描结果 · ${scan.count} ${data ? '组图文' : '个权重'}</h2><span class="muted">${bytes(scan.bytes)}</span></div>
+    <div class="row"><h2>${scan.archive ? '已选择 ZIP · ' + esc(scan.files[0].name) : `扫描结果 · ${scan.count} ${data ? '组图文' : '个权重'}`}</h2><span class="muted">${bytes(scan.bytes)}</span></div>
     <p class="muted">${esc(scan.path)}</p>
     ${scan.warnings.length ? `<details><summary>查看 ${scan.warnings.length} 条扫描提示</summary><pre class="log section-gap" tabindex="0" aria-label="扫描提示">${esc(scan.warnings.join('\n'))}</pre></details>` : ''}
     ${
-      scan.count
+      scan.count && !scan.archive
         ? `<div class="row"><label class="check"><input type="checkbox" id="all" checked>全选</label><span id="checked"></span></div>
     <div id="review" class="${data ? 'preview-grid' : 'choices'}">
     ${scan.files
@@ -283,31 +288,17 @@ function renderScan(kind) {
       ${f.path !== f.name ? `<span class="muted">上传为 ${esc(f.name)}</span>` : ''}
     </label>`,
       )
-      .join('')}</div>
-    <div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
+      .join('')}</div>`
+        : ''
+    }
+    ${scan.count ? `<div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
     <label>标识 · slug<input id="dataset-slug" maxlength="50" value="${suggested}"></label></div>
-    <div class="row line"><span class="muted">只新建私有 Dataset。${scan.archive ? '选中的图文将重新打包为 ZIP，保留原目录结构。' : '保留本地原件，上传时合并至根目录。'}</span>${btn('upload', '上传选中项', 'upload', 'primary')}</div>`
+    <div class="row line"><span class="muted">只新建私有 Dataset。${scan.archive ? '包内所有文件都会上传，包括非训练文件。' : '保留本地原件，上传时合并至根目录。'}</span>${btn('upload', scan.archive ? '上传 ZIP' : '上传选中项', 'upload', 'primary')}</div>`
         : ''
     }
   </article>`
   if (!scan.count) return
-  const checkboxes = $$('#review input'),
-    all = $('#all')
-  const selected = () => checkboxes.filter((c) => c.checked).map((c) => scan.files[c.value])
-  function selection() {
-    const files = selected()
-    all.checked = files.length === scan.count
-    all.indeterminate = !all.checked && files.length > 0
-    $('#checked').textContent =
-      `已选 ${files.length} / ${scan.count} · ${bytes(files.reduce((n, f) => n + f.bytes, 0))}`
-    $('#upload').disabled = !files.length
-  }
-  all.onchange = () => {
-    checkboxes.forEach((c) => (c.checked = all.checked))
-    selection()
-  }
-  $('#review').onchange = selection
-  selection()
+  const selected = scan.archive ? () => scan.files : bindFileSelection(scan)
   $('#upload').onclick = () => {
     const slug = $('#dataset-slug').value.trim(),
       title = $('#dataset-title').value.trim()
@@ -316,8 +307,8 @@ function renderScan(kind) {
     const files = selected()
     confirmAction(
       '上传到 Kaggle',
-      `<div class="block"><dl>${pairs({ '新建私有 Dataset': account + '/' + slug, 标题: title, 上传内容: files.length + (data ? ' 对图片和标签' : ' 个权重文件'), 大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
-      <p class="notice">${scan.archive ? '仅发送选中图文重新生成的 ZIP，包含原相对目录名。' : '选中的文件会发送到 Kaggle。'}请确认你有权上传这些内容，传输完成前请保持本地服务运行。</p></div>`,
+      `<div class="block"><dl>${pairs({ '新建私有 Dataset': account + '/' + slug, 标题: title, 上传内容: scan.archive ? files[0].name : files.length + (data ? ' 对图片和标签' : ' 个权重文件'), 大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
+      <p class="notice">${scan.archive ? '原始 ZIP 将完整发送到 Kaggle，包内文件不会经过筛选。' : '选中的文件会发送到 Kaggle。'}请确认你有权上传这些内容，传输完成前请保持本地服务运行。</p></div>`,
       '确认私密上传',
       async () => {
         const result = await api('upload', {
@@ -336,4 +327,24 @@ function renderScan(kind) {
       },
     )
   }
+}
+function bindFileSelection(scan) {
+  const checkboxes = $$('#review input'),
+    all = $('#all')
+  const selected = () => checkboxes.filter((c) => c.checked).map((c) => scan.files[c.value])
+  function selection() {
+    const files = selected()
+    all.checked = files.length === scan.count
+    all.indeterminate = !all.checked && files.length > 0
+    $('#checked').textContent =
+      `已选 ${files.length} / ${scan.count} · ${bytes(files.reduce((n, f) => n + f.bytes, 0))}`
+    $('#upload').disabled = !files.length
+  }
+  all.onchange = () => {
+    checkboxes.forEach((c) => (c.checked = all.checked))
+    selection()
+  }
+  $('#review').onchange = selection
+  selection()
+  return selected
 }

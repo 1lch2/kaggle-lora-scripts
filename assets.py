@@ -8,15 +8,13 @@ import shutil
 import stat
 import tempfile
 import threading
-import zipfile
-from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path
 
 from kaggle import api
 from PIL import Image, ImageOps
 
-from cloud.data_layout import IMAGE_TYPES, zip_entries
+from cloud.data_layout import IMAGE_TYPES
 
 
 def _pages(fetch):
@@ -61,14 +59,6 @@ class _File:
     size: int
     modified: int
     identity: int
-    member: zipfile.ZipInfo | None = field(default=None, compare=False)
-
-    @property
-    def payload_size(self):
-        return self.member.file_size if self.member else self.size
-
-    def open(self, archive):
-        return archive.open(self.member) if self.member else self.path.open("rb")
 
     @classmethod
     def snapshot(cls, path):
@@ -110,66 +100,51 @@ def _local_files(root):
                 yield folder / name, captions.get(Path(name).stem.casefold())
 
 
-def _archive_files(entries):
-    captions = {name[:-4]: PurePosixPath(name) for name in entries if name.lower().endswith(".txt")}
-    for name in sorted(entries):
-        source = PurePosixPath(name)
-        yield source, captions.get(source.with_suffix("").as_posix())
-
-
 def scan_local(path, kind):
-    """One review item per image/TXT pair or model. Training ZIPs retain their layout."""
+    """Treat a selected ZIP as a single opaque file. Only the Notebook opens it."""
     root = Path(path.strip().strip('"'))
     if (kind not in {"data", "model"} or not root.is_absolute() or root == root.parent
             or root.drive.startswith("\\") or ":" in str(root)[len(root.drive):]
             or not root.exists() or root.resolve() != root):
         raise ValueError("请选择本机绝对路径，不能是盘符根目录、网络路径或链接")
     if root.is_file() and kind == "data" and root.suffix.lower() == ".zip":
-        snapshot = _File.snapshot(root)
-        try:
-            with zipfile.ZipFile(root) as archive:
-                return _scan(root, kind, archive, snapshot)
-        except zipfile.BadZipFile as exc:
-            raise ValueError("无法读取 ZIP，请检查压缩包是否完整") from exc
+        file = _File.snapshot(root)
+        if not file.size or root.name.startswith("."):
+            raise ValueError("请选择非空且文件名不以点开头的 ZIP")
+        entry = dict(path=root.name, name=root.name, bytes=file.size)
+        return _register_scan({root.name: _Item(root.name, file, None)}, [entry], [], archive=True)
     if not root.is_dir() and (kind != "model" or root.suffix.lower() != ".safetensors"):
         raise ValueError("请选择训练集目录、训练集 ZIP、模型目录或单个 .safetensors 文件")
-    return _scan(root, kind)
-
-
-def _scan(root, kind, archive=None, snapshot=None):
     base = root if root.is_dir() else root.parent
     items, names, files, warnings = {}, set(), [], []
     allowed = IMAGE_TYPES if kind == "data" else {".safetensors"}
-    entries = zip_entries(archive) if archive else None
-    pairs = _archive_files(entries) if archive else _local_files(root)
-    for source, caption in pairs:
+    for source, caption in _local_files(root):
         suffix = source.suffix.lower()
         if suffix not in allowed:
             continue
-        rel = source.as_posix() if archive else source.relative_to(base).as_posix()
+        rel = source.relative_to(base).as_posix()
         txt = None
         try:
-            file = replace(snapshot, member=entries[rel]) if archive else _File.snapshot(source)
-            if not file.payload_size:
+            file = _File.snapshot(source)
+            if not file.size:
                 raise ValueError("空文件")
             if kind == "data":
                 if caption is None:
                     raise ValueError("缺少同名 .txt")
-                txt = replace(snapshot, member=entries[caption.as_posix()]) if archive else _File.snapshot(caption)
-                if txt.payload_size > 1024 * 1024:
+                txt = _File.snapshot(caption)
+                if txt.size > 1024 * 1024:
                     raise ValueError("标签文件大于 1 MiB")
-                with txt.open(archive) as stream:
-                    text = stream.read().decode("utf-8-sig").strip()
+                text = txt.path.read_text(encoding="utf-8-sig").strip()
                 if not text or "\x00" in text:
                     raise ValueError("标签为空或格式不正确")
-                with file.open(archive) as stream, Image.open(stream, formats=("JPEG", "PNG", "BMP", "WEBP")) as image:
+                with Image.open(file.path, formats=("JPEG", "PNG", "BMP", "WEBP")) as image:
                     if image.width * image.height > Image.MAX_IMAGE_PIXELS:
                         raise ValueError("图片尺寸超过预览上限")
-        except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, Image.DecompressionBombError) as exc:
+        except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
             warnings.append(f"跳过 {rel}（{exc}）")
             continue
         # Kohya matches captions by stem, even for two images with different extensions.
-        original = source.with_suffix("").as_posix() if archive else source.stem
+        original = source.stem
         stem = original
         index = 1
         # The Kaggle CLI silently omits dataset-cover-image.* from data uploads.
@@ -181,19 +156,23 @@ def _scan(root, kind, archive=None, snapshot=None):
         if index > 1:
             warnings.append(f"上传时将 {rel} 改为 {name}，避免重名或保留名称")
         items[rel] = _Item(name, file, txt)
-        entry = dict(path=rel, name=name, bytes=file.payload_size + (txt.payload_size if txt else 0))
+        entry = dict(path=rel, name=name, bytes=file.size + (txt.size if txt else 0))
         if txt:
             entry["caption"] = text
         files.append(entry)
     if not files:
         warnings.append("没有找到有效图文对" if kind == "data" else "没有找到 .safetensors 模型")
+    return _register_scan(items, files, warnings)
+
+
+def _register_scan(items, files, warnings, archive=False):
     token = secrets.token_urlsafe(24)
     with _lock:
         if len(_scans) >= 16:
             del _scans[next(iter(_scans))]
         _scans[token] = items
     return dict(token=token, count=len(files), bytes=sum(f["bytes"] for f in files),
-                files=files, warnings=warnings, archive=bool(archive))
+                files=files, warnings=warnings, archive=archive)
 
 
 def _get_scan(token):
@@ -209,8 +188,7 @@ def preview(token, path):
         raise ValueError("只允许预览本次扫描中的训练图片")
     item.file.check()
     out = io.BytesIO()
-    source = zipfile.ZipFile(item.file.path) if item.file.member else nullcontext()
-    with source as archive, item.file.open(archive) as stream, Image.open(stream) as image:
+    with Image.open(item.file.path) as image:
         image.thumbnail((384, 384))
         scaled = ImageOps.exif_transpose(image).convert("RGB")
         scaled.info.clear()
@@ -226,15 +204,6 @@ def _stage(original, target):
         except OSError:
             pass  # Separate volumes or a filesystem without hard links.
     shutil.copyfile(original, target)
-
-
-def _stage_zip(selected, directory):
-    # Repack reviewed content only. Never extract member names to the local filesystem.
-    with zipfile.ZipFile(selected[0].file.path) as source, zipfile.ZipFile(directory / "training.zip", "w") as out:
-        for item in selected:
-            for file, name in ((item.file, item.name), (item.txt, item.name.rsplit(".", 1)[0] + ".txt")):
-                with file.open(source) as src, out.open(name, "w") as dst:
-                    shutil.copyfileobj(src, dst)
 
 
 def upload(token, slug, title, paths=None):
@@ -261,14 +230,11 @@ def upload(token, slug, title, paths=None):
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache, prefix="upload-") as temp:
         directory = Path(temp)
-        if selected[0].file.member:
-            _stage_zip(selected, directory)
-        else:
-            for item in selected:
-                target = directory / item.name
-                _stage(item.file.path, target)
-                if item.txt:
-                    _stage(item.txt.path, target.with_suffix(".txt"))
+        for item in selected:
+            target = directory / item.name
+            _stage(item.file.path, target)
+            if item.txt:
+                _stage(item.txt.path, target.with_suffix(".txt"))
         for f in originals:
             f.check()
         (directory / "dataset-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")

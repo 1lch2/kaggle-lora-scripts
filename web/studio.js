@@ -512,7 +512,7 @@ function route() {
   $('#subtitle').textContent =
     {
       train: !cfg.model_ref && !cfg.data_ref ? '首次使用请先在「运行环境」核对账号和配额，再选择模型和训练集。' : '',
-      data: '预览图文对，上传到新的 Kaggle 私有 Dataset。',
+      data: '整包上传 ZIP，或从文件夹勾选图文对，创建 Kaggle 私有 Dataset。',
       model: '管理底模、VAE 和文本编码器权重。',
       jobs: '查看训练状态、运行日志和输出文件。',
       env: '检查 Kaggle 账号、GPU 配额与私有环境包。',

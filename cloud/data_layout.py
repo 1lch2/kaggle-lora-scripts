@@ -6,15 +6,23 @@ import stat
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
+def _zip_parts(name):
+    parts = name.removesuffix("/").split("/")
+    if ("\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts)
+            or not name.isprintable()):
+        raise ValueError(f"ZIP 路径无效 {name!r}")
+    return parts
+
+
 def zip_entries(archive):
     """Only normal, unambiguous members under a relative archive root."""
     files = {}
     for info in archive.infolist():
         name = info.filename
-        parts = name.removesuffix("/").split("/")
-        if ("\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts)
-                or info.orig_filename != name or not name.isprintable()):
-            raise ValueError(f"ZIP 路径无效 {name!r}")
+        # A Unicode Path extra field can replace a legacy name. Check both paths.
+        if info.orig_filename != name:
+            _zip_parts(info.orig_filename)
+        parts = _zip_parts(name)
         kind = stat.S_IFMT(info.external_attr >> 16)
         if kind not in (0, stat.S_IFREG, stat.S_IFDIR) or info.flag_bits & 1:
             raise ValueError(f"ZIP 包含链接、特殊文件或加密文件 {name}")
