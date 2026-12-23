@@ -55,3 +55,5 @@ uv pip install -r requirements-cli.txt
 ## 直接发给 Agent
 
 > 请按本仓库 AGENTS.md 和 README.md 帮我安装并启动 LoRA Studio，连接我自己的 Kaggle 账号。浏览器授权让我操作。核对账号、GPU 配额和环境状态，告诉我还缺哪些模型和训练素材。先停在提交前，不上传文件、不构建环境包、不启动训练。
+
+实验性 [Anima 单芯片 TPU v5e Notebook](tpu/README.md) 使用独立入口，包含运行和验收说明。

@@ -1,0 +1,103 @@
+{
+  "settings": {
+    "network_dim": 16,
+    "network_alpha": 8,
+    "train_batch_size": 1,
+    "max_train_epochs": 1,
+    "optimizer_type": "Prodigy",
+    "lr_scheduler": "constant",
+    "learning_rate": 1.0,
+    "seed": 42,
+    "output_name": "deToledoArknights_V1",
+    "lora_type": "lora",
+    "qwen3_max_token_length": 512,
+    "t5_max_token_length": 512,
+    "timestep_sampling": "shift",
+    "sigmoid_scale": 1,
+    "discrete_flow_shift": 3,
+    "weighting_scheme": "uniform",
+    "split_attn": false,
+    "vae_disable_cache": false,
+    "unsloth_offload_checkpointing": false,
+    "prior_loss_weight": 1,
+    "save_model_as": "safetensors",
+    "save_precision": "fp16",
+    "save_every_n_epochs": 6,
+    "save_state": false,
+    "gradient_checkpointing": true,
+    "gradient_accumulation_steps": 1,
+    "network_train_unet_only": true,
+    "network_train_text_encoder_only": false,
+    "unet_lr": 1.0,
+    "text_encoder_lr": 0.0,
+    "lr_warmup_steps": 0,
+    "dim_from_weights": false,
+    "train_norm": false,
+    "network_module": "networks.lora_anima",
+    "network_dropout": 0,
+    "log_with": "tensorboard",
+    "weighted_captions": false,
+    "mixed_precision": "bf16",
+    "full_fp16": false,
+    "no_half_vae": false,
+    "lowram": false,
+    "cache_latents": true,
+    "cache_latents_to_disk": false,
+    "cache_text_encoder_outputs": true,
+    "cache_text_encoder_outputs_to_disk": false,
+    "persistent_data_loader_workers": false,
+    "max_data_loader_n_workers": 0,
+    "disable_mmap_load_safetensors": false,
+    "cpu_offload_checkpointing": false,
+    "ddp_gradient_as_bucket_view": false,
+    "attn_mode": "sdpa",
+    "optimizer_args": [
+      "decouple=True",
+      "weight_decay=0.01",
+      "use_bias_correction=True",
+      "d_coef=2.0"
+    ]
+  },
+  "dataset": {
+    "enable_bucket": true,
+    "min_bucket_reso": 256,
+    "bucket_reso_steps": 64,
+    "bucket_no_upscale": false,
+    "batch_size": 1,
+    "resolution": 1024,
+    "max_bucket_reso": 2048
+  },
+  "subset": {
+    "caption_extension": ".txt",
+    "shuffle_caption": false,
+    "keep_tokens": 0,
+    "color_aug": false,
+    "flip_aug": false,
+    "random_crop": false,
+    "num_repeats": 1
+  },
+  "logs": "logs",
+  "output": "lora",
+  "groups": [
+    {
+      "count": 12,
+      "name": "2_medium",
+      "repeats": 2
+    },
+    {
+      "count": 12,
+      "name": "3_high",
+      "repeats": 3
+    },
+    {
+      "count": 8,
+      "name": "3_official",
+      "repeats": 3
+    }
+  ],
+  "archive": false,
+  "stage": false,
+  "json_labels": false,
+  "random_prompt": false,
+  "prompt": ""
+}
