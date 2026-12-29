@@ -11,11 +11,28 @@ def _insert(source, anchor, *, before="", after=""):
     return source.replace(line, "\n" + "\n".join(lines) + "\n")
 
 
-def _anima_trainer(source, staged):
+def keep_anima_tail(gpu, plan):
+    # Keeping activations consumes extra VRAM. Stay within the tested T4 workload.
+    settings = plan["settings"]
+    resolution = plan["dataset"]["resolution"]
+    longest = resolution if isinstance(resolution, int) else max(resolution)
+    return ("T4" in gpu.split() and longest <= 1024 and settings["train_batch_size"] == 1
+            and settings.get("gradient_checkpointing") and settings.get("cache_latents")
+            and settings.get("cache_text_encoder_outputs")
+            and not any(settings.get(key) for key in (
+                "blocks_to_swap", "cpu_offload_checkpointing", "unsloth_offload_checkpointing")))
+
+
+def _anima_trainer(source, staged, keep_tail):
     # The wrapper has already exported both TOMLs with the original mount paths.
     names = {"MODEL": "pretrained_model_name_or_path", "VAE": "vae", "QWEN3": "qwen3"}
     updates = "\n".join(f"        args.{names[key]} = {path!r}" for key, path in staged.items())
     source = _insert(source, "    def train(self, args):", after=updates)
+    if keep_tail:
+        source = _insert(source, "                unet.enable_gradient_checkpointing()",
+                         after="                for block in unet.blocks[-2:]:\n"
+                               "                    block.disable_gradient_checkpointing()\n"
+                               "                accelerator.print('Anima T4 · 末尾两个 Block 保留激活')")
     source = _insert(source, "            for step, batch in enumerate(skipped_dataloader or train_dataloader):",
                      before="            from studio_profile import StepTimer\n"
                             "            timer = StepTimer(accelerator, args.output_dir)")
@@ -32,14 +49,14 @@ def _anima_trainer(source, staged):
                          "                    timer.end(global_step, current_loss, accelerator.optimizer_step_was_skipped)")
 
 
-def anima_entry(stack, repo, entry, staged, profile):
+def anima_entry(stack, repo, entry, staged, profile, *, keep_tail):
     try:
         # Keep the wrapper at scripts/<dir>/ so its ROOT and backend checks are unchanged.
         root = Path(stack.enter_context(TemporaryDirectory(dir=repo / "scripts", prefix="studio-")))
         wrapper = _insert((repo / entry).read_text("utf8"), "    prefer_upstream_imports(upstream_path)",
                           after="    sys.path.insert(0, str(Path(__file__).resolve().parent))")
         trainer = (repo / "vendor/sd-scripts/train_network.py").read_text("utf8")
-        files = {Path(entry).name: wrapper, "train_network.py": _anima_trainer(trainer, staged),
+        files = {Path(entry).name: wrapper, "train_network.py": _anima_trainer(trainer, staged, keep_tail),
                  "studio_profile.py": profile}
         for name, source in files.items():
             compile(source, name, "exec")

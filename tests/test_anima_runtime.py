@@ -6,7 +6,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from cloud.anima_runtime import anima_entry
+from cloud.anima_runtime import anima_entry, keep_anima_tail
 from cloud import profile_step
 
 
@@ -34,6 +34,11 @@ class Trainer:
     def train(self, args):
         print(args.pretrained_model_name_or_path, args.vae)
         accelerator = Mock(process_index=0, optimizer_step_was_skipped=False)
+        unet = Mock(blocks=[Mock() for _ in range(4)])
+        if unet:
+            if unet.blocks:
+                unet.enable_gradient_checkpointing()
+        print([block.disable_gradient_checkpointing.call_count for block in unet.blocks])
         accelerator.accumulate.return_value = nullcontext()
         optimizer, network, training_model, loss = Mock(), Mock(), Mock(), Mock()
         loss.detach.return_value.item.return_value = 0.25
@@ -66,9 +71,10 @@ class AnimaRuntimeTests(TestCase):
 
     def test_only_staged_weights_overridden_and_original_entry_preserved(self):
         with ExitStack() as stack:
-            path = anima_entry(stack, self.repo, self.entry, {"MODEL": "temp/model's.safetensors"}, self.profile)
+            path = anima_entry(stack, self.repo, self.entry, {"MODEL": "temp/model's.safetensors"}, self.profile,
+                               keep_tail=True)
             out = subprocess.check_output([sys.executable, path], cwd=self.repo, text=True)
-            self.assertEqual(out.splitlines(), ["temp/model's.safetensors mounted-vae", "saved 5"])
+            self.assertEqual(out.splitlines(), ["temp/model's.safetensors mounted-vae", "[0, 0, 1, 1]", "saved 5"])
             rows = [json.loads(line) for line in (self.repo / "steps-rank0.jsonl").read_text().splitlines()]
             self.assertEqual([(r["step"], r["microbatches"]) for r in rows], [(4, 2), (5, 2)])
         self.assertFalse(Path(path).exists())
@@ -78,4 +84,21 @@ class AnimaRuntimeTests(TestCase):
     def test_unknown_trainer_uses_original_entry(self):
         self.trainer.write_text("class NewTrainer: pass", encoding="utf8")
         with ExitStack() as stack:
-            self.assertEqual(anima_entry(stack, self.repo, self.entry, {"MODEL": "temp"}, self.profile), self.entry)
+            self.assertEqual(anima_entry(stack, self.repo, self.entry, {"MODEL": "temp"}, self.profile,
+                                         keep_tail=False), self.entry)
+
+    def test_preserve_full_checkpointing_outside_small_cached_t4_runs(self):
+        settings = dict(gradient_checkpointing=True, train_batch_size=1, cache_latents=True,
+                        cache_text_encoder_outputs=True)
+        plan = dict(settings=settings, dataset={"resolution": [768, 1024]})
+        self.assertTrue(keep_anima_tail("Tesla T4", plan))
+        self.assertFalse(keep_anima_tail("Tesla P100", plan))
+        self.assertFalse(keep_anima_tail("T4", plan | {"dataset": {"resolution": 1536}}))
+        for changes in (dict(gradient_checkpointing=False), dict(cpu_offload_checkpointing=True),
+                        dict(unsloth_offload_checkpointing=True), dict(blocks_to_swap=6),
+                        dict(train_batch_size=2), dict(cache_latents=False), dict(cache_text_encoder_outputs=False)):
+            self.assertFalse(keep_anima_tail("T4", plan | {"settings": settings | changes}))
+        with ExitStack() as stack:
+            path = anima_entry(stack, self.repo, self.entry, {}, self.profile, keep_tail=False)
+            out = subprocess.check_output([sys.executable, path], cwd=self.repo, text=True)
+            self.assertEqual(out.splitlines(), ["mount mounted-vae", "[0, 0, 0, 0]", "saved 5"])
