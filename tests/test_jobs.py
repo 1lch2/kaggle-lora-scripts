@@ -105,21 +105,26 @@ class JobChecks(TestCase):
         with self.assertRaisesRegex(ValueError, "缺少标签"):
             jobs._check_sources(self.cfg | dict(train_data_dir=choice["path"], data_groups=choice["groups"]))
 
-    def test_tensorboard_metrics_live_and_completed(self):
+    def test_training_and_gpu_metrics_live_and_completed(self):
         data = ['LORA_TB {"step":2,"values":{"loss":0.3,"bad":NaN}}',
                 'LORA_TB {"step":1,"values":{"loss":1}}',
                 'LORA_TB {"step":2,"values":{"loss":0.2,"lr":0.001}}',
-                'LORA_TB {invalid}']
+                'LORA_TB {invalid}',
+                'LORA_GPU {"step":5,"values":{"0/power":65.2,"1/power":null}}',
+                'LORA_GPU {"step":0,"values":{"0/power":0,"1/power":18}}']
         events = [{"data": line} for line in data] + [{"data":"filler" * 28000}]
         self.api.kernels_logs_stream.return_value = iter(events)
-        series = {}
-        jobs._follow("me/job/1", jobs.deque(maxlen=1), series)
-        self.assertEqual(series, {"loss": {1:1,2:0.2}, "lr": {2:0.001}})
+        charts = {"LORA_TB ": {}, "LORA_GPU ": {}}
+        jobs._follow("me/job/1", jobs.deque(maxlen=1), charts)
+        self.assertEqual(charts["LORA_TB "], {"loss": {1:1,2:0.2}, "lr": {2:0.001}})
+        self.assertEqual(charts["LORA_GPU "], {"0/power": {0:0,5:65.2}, "1/power": {0:18}})
         self.api.kernels_logs.return_value = json.dumps(events)
         with patch.object(jobs, "_lookup", return_value=dict(engine="anima", state="COMPLETE",
                                                            ref="me/job", version=1)):
             self.assertEqual(jobs.metrics("me/job")["series"]["loss"], [(1,1),(2,0.2)])
             self.api.kernels_logs.assert_called_once_with("me/job/1")
+            self.assertEqual(jobs.metrics("me/job", "LORA_GPU ")["series"],
+                             {"0/power": [(0,0),(5,65.2)], "1/power": [(0,18)]})
 
     def test_generated_notebook_matches_preview(self):
         self.enterContext(patch.object(env_pack, "status", return_value={"ready": True}))

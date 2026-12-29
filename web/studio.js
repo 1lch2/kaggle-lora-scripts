@@ -77,7 +77,8 @@ let defaultCfg,
   cfg,
   imageCount = 0,
   toastTimer
-const titles = { train: '训练配置', data: '训练集', model: '模型库', jobs: '任务记录', tensorboard: 'TensorBoard', env: '运行环境' }
+const titles = { train: '训练配置', data: '训练集', model: '模型库', jobs: '任务记录', tensorboard: 'TensorBoard', performance: '性能监控', env: '运行环境' }
+const isMetricsPage = () => page === 'tensorboard' || page === 'performance'
 const slots = { data: '训练集', model: '底模', vae: 'VAE', qwen3: 'Qwen3 文本编码器' }
 const slotPaths = { data: 'train_data_dir', model: 'pretrained_model_name_or_path', vae: 'vae', qwen3: 'qwen3' }
 const slotRef = (key) => cfg[key + '_ref'] || (['vae', 'qwen3'].includes(key) ? cfg.model_ref : '')
@@ -501,7 +502,7 @@ async function presets() {
   })
 }
 function route() {
-  if (page === 'tensorboard') stopMetrics()
+  if (isMetricsPage()) stopMetrics()
   page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : 'train'
   if (dialog.open) dialog.close()
   $$('nav a').forEach((el) =>
@@ -517,16 +518,15 @@ function route() {
       jobs: '查看训练状态、运行日志和输出文件。',
       env: '检查 Kaggle 账号、GPU 配额与私有环境包。',
     }[page] || ''
-  $$('main > section').forEach(
-    (el) => (el.hidden = el.id !== (['data', 'model'].includes(page) ? 'resources' : page)),
-  )
+  const section = isMetricsPage() ? 'tensorboard' : ['data', 'model'].includes(page) ? 'resources' : page
+  $$('main > section').forEach(el => (el.hidden = el.id !== section))
   $('#header-tools').replaceChildren()
   if (page === 'train') {
     $('#header-tools').innerHTML = btn('presets', '预设管理', 'bookmark') + btn('toml', '查看 TOML', 'code')
     action('#presets', presets)
     action('#toml', showToml)
   } else if (page === 'jobs') renderJobs()
-  else if (page === 'tensorboard') renderMetrics()
+  else if (isMetricsPage()) renderMetrics()
   else if (page === 'env') renderEnv()
   else libraryPage(page)
   window.scrollTo(0, 0)

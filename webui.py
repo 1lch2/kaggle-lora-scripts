@@ -272,6 +272,11 @@ def metrics():
     return jobs.metrics(request.args["ref"])
 
 
+@app.get("/api/performance")
+def performance():
+    return jobs.metrics(request.args["ref"], "LORA_GPU ")
+
+
 @app.get("/api/checkpoints")
 def checkpoints():
     return jobs.checkpoints(request.args["ref"], request.args.get("dataset"))

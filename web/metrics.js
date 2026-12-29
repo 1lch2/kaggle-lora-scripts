@@ -37,6 +37,7 @@ function syncMetricJobs() {
   if (job && metricsSession?.ref === job.ref) return
   stopMetrics()
   $('#metrics-plots').replaceChildren()
+  $('#metrics-plots').classList.remove('metrics-single')
   $('#metrics-step').textContent = ''
   $('#metrics-time').textContent = ''
   $('#metrics-error').hidden = true
@@ -59,7 +60,55 @@ function syncMetricJobs() {
 const metricGroup = name => /loss/i.test(name) ? 0 : /^(lr|learning_rate)/i.test(name) ? 1 : 2
 const metricAxis = name => name.endsWith('/epoch_average') ? 'Epoch' : 'Step'
 
+const gpuFields = [
+  ['memory_used', '显存占用', 'MiB'],
+  ['utilization', '使用率', '%'],
+  ['power', '功耗', 'W'],
+  ['temperature', '温度', '°C'],
+  ['clock', 'SM 频率', 'MHz'],
+  ['memory_utilization', '显存读写活跃率', '%'],
+]
+function elapsed(seconds) {
+  const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+  return parts.map(n => String(n).padStart(2, '0')).join(':')
+}
+
+function updateGpuCharts(series, grid, cards) {
+  const devices = [...new Set(Object.keys(series).map(key => key.split('/')[0]))].sort()
+  const visible = new Set()
+  let latest = 0
+  for (const [field, label, unit] of gpuFields) {
+    for (const device of devices) {
+      const key = device + '/' + field
+      const points = series[key]
+      if (!points?.length) continue
+      latest = Math.max(latest, points.at(-1)[0])
+      const total = series[device + '/memory_total']?.at(-1)?.[1]
+      const capacity = field === 'memory_used' && total ? ' · 共 ' + total + ' MiB' : ''
+      if (!cards.has(key)) {
+        const card = metricChart(`GPU ${device} · ${label}`, Number(device) % 2, unit)
+        cards.set(key, card)
+      }
+      const card = cards.get(key)
+      const before = grid.children[visible.size]
+      if (before !== card) grid.insertBefore(card, before || null)
+      visible.add(key)
+      card.style.setProperty('--gpu-column', devices.length === 2 ? devices.indexOf(device) + 1 : 'auto')
+      card.draw(points, unit === '%' ? 100 : field === 'memory_used' ? total : null, capacity)
+    }
+  }
+  for (const [key, card] of cards) {
+    if (!visible.has(key)) {
+      card.remove()
+      cards.delete(key)
+    }
+  }
+  $('#metrics-step').textContent = cards.size ? '已采样至 ' + elapsed(latest) + ' · 每 5 秒采样' : ''
+}
+
 function monitorMetrics(job) {
+  const gpu = page === 'performance'
+  const interval = gpu ? 5 : 6
   const plots = $('#metrics-plots'), filter = $('#metrics-filter'), refresh = $('#metrics-refresh')
   const info = $('#metrics-info'), warning = $('#metrics-error'), stamp = $('#metrics-time')
   const session = { ref: job.ref }
@@ -70,7 +119,7 @@ function monitorMetrics(job) {
   const cards = new Map()
   const order = ['loss/current', 'loss/average', 'loss/epoch_average', 'lr/unet']
   const priority = name => order.includes(name) ? order.indexOf(name) : order.length
-  const groups = ['Loss', 'Learning rate', '其他指标'].map((title) => {
+  const groups = (gpu ? [] : ['Loss', 'Learning rate', '其他指标']).map((title) => {
     const group = document.createElement('section')
     group.hidden = true
     group.innerHTML = `<h2>${title}</h2><div class="metric-grid"></div>`
@@ -84,9 +133,21 @@ function monitorMetrics(job) {
     plots.classList.toggle('metrics-single', !!filter.value)
   }
   filter.onchange = selectMetric
-  info.textContent = '正在读取训练指标…'
+  const grid = gpu ? document.createElement('div') : null
+  if (gpu) {
+    grid.className = 'metric-grid gpu-grid'
+    plots.append(grid)
+  }
+  info.textContent = gpu ? '正在读取 GPU 采样…' : '正在读取训练指标…'
 
   function update(series) {
+    if (gpu) {
+      updateGpuCharts(series, grid, cards)
+      info.textContent = cards.size ? '' : running()
+        ? '等待 GPU 采样。只有更新后新提交的训练任务会记录性能数据。'
+        : '此任务没有 GPU 采样记录。更新后新提交的训练任务会自动采样，旧任务无法补录。'
+      return
+    }
     const entries = Object.entries(series || {})
       .map(([name, points]) => [name, points.filter(([s, v]) => Number.isFinite(s) && Number.isFinite(v))])
       .filter(([, points]) => points.length)
@@ -137,22 +198,22 @@ function monitorMetrics(job) {
     clearTimeout(session.timer)
     refresh.disabled = true
     try {
-      const result = await api('metrics?ref=' + encodeURIComponent(job.ref))
+      const result = await api((gpu ? 'performance' : 'metrics') + '?ref=' + encodeURIComponent(job.ref))
       if (!active()) return
       state = result.state || state
       $('#metrics-state').innerHTML = tag(state)
       update(result.series)
       warning.hidden = true
-      stamp.textContent = new Date().toLocaleTimeString('zh-CN') + ' 更新' + (running() ? ' · 每 6 秒刷新' : '')
+      stamp.textContent = new Date().toLocaleTimeString('zh-CN') + ' 更新' + (running() ? ` · 每 ${interval} 秒刷新` : '')
     } catch (e) {
       if (!active()) return
       if (!cards.size) info.textContent = ''
-      warning.textContent = '读取曲线失败，' + e.message + (running() ? '。6 秒后自动重试。' : '')
+      warning.textContent = '读取曲线失败，' + e.message + (running() ? `。${interval} 秒后自动重试。` : '')
       warning.hidden = false
     } finally {
       if (active()) {
         refresh.disabled = false
-        if (running()) session.timer = setTimeout(load, 6000)
+        if (running()) session.timer = setTimeout(load, interval * 1000)
       }
     }
   }
@@ -161,8 +222,9 @@ function monitorMetrics(job) {
 }
 
 // Keep each chart and keyboard cursor in place while the job emits new points.
-function metricChart(name, group) {
-  const axis = metricAxis(name)
+function metricChart(name, group, unit = '') {
+  const axis = unit ? '采样时间' : metricAxis(name)
+  const formatX = unit ? elapsed : String
   const card = document.createElement('figure')
   card.className = ['metric-loss', 'metric-lr', 'metric-other'][group]
   card.innerHTML = `<figcaption>${esc(name)}</figcaption>
@@ -179,7 +241,7 @@ function metricChart(name, group) {
     </div>
     <details><summary>查看数据</summary>
       <div class="metric-table"><table aria-label="${esc(name)} 数据">
-        <thead><tr><th scope="col">${axis}</th><th scope="col">值</th></tr></thead><tbody></tbody>
+        <thead><tr><th scope="col">${axis}</th><th scope="col">值${unit ? ' (' + unit + ')' : ''}</th></tr></thead><tbody></tbody>
       </table></div>
     </details>`
   const graph = $('.metric-graph', card), line = $('polyline', card), cursor = $('.metric-cursor', card)
@@ -192,12 +254,13 @@ function metricChart(name, group) {
   function read(i) {
     index = i
     const [step, value] = data[i]
-    $('.metric-reading strong', card).textContent = fmt(value)
-    $('.metric-reading span', card).textContent = (i === data.length - 1 ? '最新 · ' : '') + axis + ' ' + step
+    const reading = fmt(value) + (unit ? ' ' + unit : '')
+    $('.metric-reading strong', card).textContent = reading
+    $('.metric-reading span', card).textContent = (i === data.length - 1 ? '最新 · ' : '') + axis + ' ' + formatX(step)
     cursor.style.left = 100 * x(step) + '%'
     cursor.style.setProperty('--point', 100 * y(value) + '%')
     graph.setAttribute('aria-valuenow', i)
-    graph.setAttribute('aria-valuetext', `${axis} ${step}，值 ${value}`)
+    graph.setAttribute('aria-valuetext', `${axis} ${formatX(step)}，值 ${reading}`)
   }
 
   function inspect(event) {
@@ -230,15 +293,17 @@ function metricChart(name, group) {
 
   function showTable() {
     table.innerHTML = details.open
-      ? data.map(([s, v]) => `<tr><td>${s}</td><td>${v}</td></tr>`).join('')
+      ? data.map(([s, v]) => `<tr><td>${formatX(s)}</td><td>${v}</td></tr>`).join('')
       : ''
   }
   details.ontoggle = showTable
-  card.draw = (points) => {
+  card.draw = (points, ceiling, capacity = '') => {
+    if (unit) $('figcaption', card).textContent = name + capacity
     data = points
     first = points[0][0]
     last = points.at(-1)[0]
-    low = high = points[0][1]
+    low = unit ? 0 : points[0][1]
+    high = ceiling || points[0][1]
     for (const [, value] of points) {
       low = Math.min(low, value)
       high = Math.max(high, value)
@@ -250,9 +315,11 @@ function metricChart(name, group) {
       row.innerHTML = values.map(v => `<span>${v}</span>`).join('')
     }
     labels('.metric-y', high === low ? [fmt(high, 4)] :
-      Array.from({length: 5}, (_, i) => fmt(high - (high - low) * i / 4, 4)))
-    labels('.metric-x', first === last ? [first] : last - first < 4 ? [first, last] :
-      Array.from({length: 5}, (_, i) => Math.round(first + (last - first) * i / 4)))
+      Array.from({length: 5}, (_, i) => fmt(high - (high - low) * i / 4, unit ? 5 : 4)))
+    const ticks = unit ? 3 : 5
+    const times = first === last ? [first] : last - first < 4 ? [first, last] :
+      Array.from({length: ticks}, (_, i) => Math.round(first + (last - first) * i / (ticks - 1)))
+    labels('.metric-x', times.map(formatX))
     graph.setAttribute('aria-valuemax', data.length - 1)
     read(tracking ? Math.min(index, data.length - 1) : data.length - 1)
     if (details.open) showTable()

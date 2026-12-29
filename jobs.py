@@ -253,7 +253,7 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
     cells["inspect"].source = "\n".join((cloud / file).read_text(encoding="utf8")
                                          for file in ("data_layout.py", "inspect_inputs.py"))
     prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in (
-        "config_files.py", "prepare.py", "checkpoint_monitor.py", "checkpoint_publish.py"))
+        "config_files.py", "prepare.py", "checkpoint_monitor.py", "checkpoint_publish.py", "gpu_monitor.py"))
     cells["train"].source = prepare + "\n" + cells["train"].source
     nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
         (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
@@ -402,8 +402,8 @@ _streams = {}
 _stream_lock = Lock()
 
 
-def _collect_metrics(line, series):
-    for part in line.split("LORA_TB ")[1:]:
+def _collect_metrics(line, series, marker):
+    for part in line.split(marker)[1:]:
         try:
             record, _ = json.JSONDecoder().raw_decode(part)
             step, values = record["step"], record["values"]
@@ -416,7 +416,7 @@ def _collect_metrics(line, series):
                 series.setdefault(name, {})[step] = value
 
 
-def _follow(version, lines, series):
+def _follow(version, lines, charts):
     """Keep a single live reader per job. Charts outlive the rolling text window."""
     from kaggle import api
     try:
@@ -431,14 +431,15 @@ def _follow(version, lines, series):
                 except UnicodeError:
                     pass
             with _stream_lock:
-                _collect_metrics(line, series)
+                for marker, series in charts.items():
+                    _collect_metrics(line, series, marker)
                 lines.append(line.rstrip()[-4096:])
     except Exception:
         with _stream_lock:
             lines.append("实时日志连接中断，请刷新日志。")
 
 
-def _read_log(ref, charts=False):
+def _read_log(ref, marker=None):
     from kaggle import api
     job = _lookup(ref)
     if job.get("rejected"):
@@ -448,12 +449,12 @@ def _read_log(ref, charts=False):
     version = _version(job)
     with _stream_lock:
         if job["state"] == "RUNNING":
-            worker, lines, series = _streams.get(version, (None, deque(maxlen=1500), {}))
+            worker, lines, charts = _streams.get(version, (None, deque(maxlen=1500), {"LORA_TB ": {}, "LORA_GPU ": {}}))
             if not worker or not worker.is_alive():
-                worker = Thread(target=_follow, args=(version, lines, series), daemon=True)
-                _streams[version] = (worker, lines, series)
+                worker = Thread(target=_follow, args=(version, lines, charts), daemon=True)
+                _streams[version] = (worker, lines, charts)
                 worker.start()
-            points = {k: v.copy() for k, v in series.items()} if charts else {}
+            points = {k: v.copy() for k, v in charts.get(marker, {}).items()}
             return job, "\n".join(lines)[-160000:] or "正在连接 Kaggle 实时日志…", points
         _streams.pop(version, None)
     if job["state"] not in FINAL:
@@ -466,8 +467,8 @@ def _read_log(ref, charts=False):
     if isinstance(events, list):
         raw = "\n".join(e["data"].rstrip() for e in events if isinstance(e, dict) and e.get("data"))
     series = {}
-    if charts:
-        _collect_metrics(raw, series)
+    if marker:
+        _collect_metrics(raw, series, marker)
     return job, raw[-160000:] or job.get("detail") or "暂无日志", series
 
 
@@ -475,8 +476,8 @@ def logs(ref):
     return _read_log(ref)[1]
 
 
-def metrics(ref):
-    job, _, series = _read_log(ref, charts=True)
+def metrics(ref, marker="LORA_TB "):
+    job, _, series = _read_log(ref, marker)
     return {"state": job["state"], "series": {k: sorted(v.items()) for k, v in series.items()}}
 
 

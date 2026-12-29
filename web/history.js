@@ -320,7 +320,7 @@ async function refreshJobs({ sync = false, force = false } = {}) {
         jobs.forEach(job => previous.add(job))
         renderRecent()
         if (page === 'jobs') renderJobs()
-        if (page === 'tensorboard') syncMetricJobs()
+        if (isMetricsPage()) syncMetricJobs()
       }
     }
     if (sync) {
@@ -353,7 +353,7 @@ async function refreshJobs({ sync = false, force = false } = {}) {
     loadingHistory = false
     renderRecent()
     if (page === 'jobs') renderJobs()
-    if (page === 'tensorboard') syncMetricJobs()
+    if (isMetricsPage()) syncMetricJobs()
   }
 }
 function viewLog(job) {
