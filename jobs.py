@@ -54,6 +54,8 @@ def migrate_config(cfg):
 def normalize(cfg):
     cfg = migrate_config(cfg)
     base = defaults()
+    if cfg.get("engine") == "moss":
+        base.update(training.MOSS_DEFAULTS)
     if cfg.keys() - base.keys():
         raise ValueError("未识别的训练参数：" + ", ".join(sorted(cfg.keys() - base.keys())))
     c = base | cfg
@@ -113,9 +115,9 @@ def normalize(cfg):
 def _inputs(c):
     refs = {"IMAGE_DIR": (c["data_ref"], c["train_data_dir"]),
             "MODEL": (c["model_ref"], c["pretrained_model_name_or_path"])}
-    if c["vae"] or c["engine"] == "anima":
+    if c["vae"] or c["engine"] in ("anima", "moss"):
         refs["VAE"] = (c["vae_ref"] or c["model_ref"], c["vae"])
-    if c["engine"] == "anima":
+    if c["engine"] in ("anima", "moss"):
         refs["QWEN3"] = (c["qwen3_ref"] or c["model_ref"], c["qwen3"])
     refs.update(training.extra_inputs(training.active(c)))
     return refs
@@ -147,7 +149,8 @@ def preview(cfg):
     paths = {}
     for key, (ref, path) in _inputs(c).items():
         if not ref or not path:
-            missing.append({"IMAGE_DIR": "训练集", "MODEL": "底模", "VAE": "VAE", "QWEN3": "Qwen3"}[key])
+            missing.append({"IMAGE_DIR": "训练集", "MODEL": "底模", "VAE": "VAE",
+                            "QWEN3": "Qwen3.5" if c["engine"] == "moss" else "Qwen3"}[key])
         paths[key] = str(PurePosixPath("/kaggle/input/datasets", ref, path)) if ref and path else "<待选择>"
     train, dataset = render_files(plan, paths, f"/kaggle/working/{plan['output']}/<本次任务>")
     if c["data_zip"]:
@@ -247,23 +250,33 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
                   CHECKPOINT_REF=_checkpoint_ref(c, ref), STUDIO_CONFIG=c, STUDIO_COUNT=count,
                   STUDIO_TIMEOUT_SECONDS=timeout_seconds)
     cells["parameters"].source = "".join(f"{k} = {v!r}\n" for k, v in values.items()) + "SETTINGS = PLAN['settings']\n" + _RESOLVE
+    trainer = "KohakuMossTrainer" if c["engine"] == "moss" else "LoRA Scripts Next"
     cells["overview"].source = (
-        "# LoRA Scripts Next · 私密训练任务\n\n由本地工作台生成。重新运行会使用 GPU 配额并启动训练。")
+        f"# {trainer} · 私密训练任务\n\n由本地工作台生成。重新运行会使用 GPU 配额并启动训练。")
     cloud = ROOT / "cloud"
-    cells["inspect"].source = "\n".join((cloud / file).read_text(encoding="utf8")
-                                         for file in ("data_layout.py", "inspect_inputs.py"))
-    prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in (
-        "config_files.py", "prepare.py", "checkpoint_monitor.py", "checkpoint_publish.py", "gpu_monitor.py"))
-    if c["engine"] == "anima":
-        stage = (cloud / "weight_stage.py").read_text(encoding="utf8")
-        cells["provision"].source = (stage + "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n"
-                                     + cells["provision"].source)
-        prepare += "\n" + (cloud / "anima_runtime.py").read_text(encoding="utf8")
-        profile = (cloud / "profile_step.py").read_text(encoding="utf8")
-        prepare += f"\nSTEP_PROFILE = {profile!r}\n"
-    cells["train"].source = prepare + "\n" + cells["train"].source
-    nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
-        (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
+
+    def snippets(*files):
+        return "\n".join((cloud / file).read_text(encoding="utf8") for file in files)
+
+    cells["inspect"].source = snippets("data_layout.py", "inspect_inputs.py")
+    if c["engine"] == "moss":
+        cells["provision"].source = snippets("moss_install.py")
+        cells["preflight"].source = snippets("config_files.py", "moss_config.py") + (
+            "\nMOSS_RUN = prepare_moss(BASE, REPO, WORK, PATHS, PLAN, STUDIO_CONFIG)\n")
+        cells["train"].source = snippets("gpu_monitor.py", "moss_train.py")
+    else:
+        prepare = snippets("config_files.py", "prepare.py", "checkpoint_monitor.py",
+                           "checkpoint_publish.py", "gpu_monitor.py")
+        if c["engine"] == "anima":
+            stage = snippets("weight_stage.py")
+            cells["provision"].source = (stage + "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n"
+                                         + cells["provision"].source)
+            prepare += "\n" + snippets("anima_runtime.py")
+            profile = snippets("profile_step.py")
+            prepare += f"\nSTEP_PROFILE = {profile!r}\n"
+        cells["train"].source = prepare + "\n" + cells["train"].source
+        nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
+            snippets("tensorboard_monitor.py"), id="tensorboard"))
     slug = ref.split("/")[1]
     meta = dict(id=ref, title=slug.replace("-", " "), language="python", kernel_type="notebook",
                 code_file="train.ipynb", is_private=True, enable_gpu=True, enable_tpu=False,
@@ -488,7 +501,7 @@ def metrics(ref, marker="LORA_TB "):
     return {"state": job["state"], "series": {k: sorted(v.items()) for k, v in series.items()}}
 
 
-OUTPUT_PATTERN = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|steps-rank\d+\.jsonl|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
+OUTPUT_PATTERN = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|(?:steps-rank\d+|metrics)\.jsonl|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
 
 
 def _output_job(ref):

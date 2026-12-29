@@ -571,6 +571,10 @@ select {
   background: white url(/static/down.svg) right 11px center/15px no-repeat;
   padding-right: 32px;
 }
+.plan select:disabled {
+  cursor: not-allowed;
+  background-color: #f4f5f9;
+}
 input:not([type='checkbox'], [type='radio']):focus,
 textarea:focus,
 select:focus {
@@ -608,7 +612,7 @@ input[type='checkbox'] {
 }
 .segmented {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 3px;
   background: #f2f3f8;
   border: 0;

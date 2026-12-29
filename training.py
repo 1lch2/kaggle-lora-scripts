@@ -1,4 +1,4 @@
-"""Translate the pinned Kohya WebUI schemas into sd-scripts settings for Kaggle."""
+"""Translate Studio training options into validated Kaggle job settings."""
 import json
 import math
 from pathlib import Path
@@ -15,6 +15,18 @@ DATA = {"enable_bucket", "min_bucket_reso", "max_bucket_reso", "bucket_reso_step
 SUBSET = {"caption_extension", "shuffle_caption", "keep_tokens", "keep_tokens_separator", "flip_aug",
           "color_aug", "random_crop", "caption_dropout_rate", "caption_dropout_every_n_epochs",
           "caption_tag_dropout_rate"}
+# The MOSS adapter trains for a fixed step count. Epochs only exist in the shared Studio form.
+MOSS_DEFAULTS = dict(resolution=1024, height=0, train_batch_size=1, num_gpus=1, max_train_epochs=1,
+                     optimizer_type="AdamW8bit", lr_scheduler="constant", use_pack=False, checkpoint_sync=False)
+MOSS_FILES = dict(pretrained_model_name_or_path="moss_image_base_int8_convrot.safetensors",
+                  qwen3="qwen3.5_9b_int8_convrot.safetensors", vae="flux2-vae_small.safetensors")
+# KohakuMossTrainer is independent of the generated Kohya schemas.
+SCHEMAS["moss"] = [dict(title="MOSS-Image · KohakuMossTrainer", fields=[
+    dict(key=key, type="string", label=label, defaultValue=MOSS_DEFAULTS[key], conditions=[],
+         options=[dict(value=MOSS_DEFAULTS[key], label=MOSS_DEFAULTS[key])])
+    for key, label in (("optimizer_type", "优化器"), ("lr_scheduler", "学习率计划"))
+] + [dict(key="max_train_steps", type="number", label="最大训练步数", defaultValue=20, min=1, conditions=[],
+          description="按步数结束训练，完成时保存一次 LoRA。")])]
 # Keep the old Kaggle profile for existing presets. Never write caches on a read-only mount.
 DEFAULTS = dict(mixed_precision="fp16", save_precision="fp16", save_every_n_epochs=1,
                 unet_lr="", text_encoder_lr="", network_train_unet_only=True, gradient_checkpointing=True,
@@ -134,6 +146,13 @@ def active(c):
         values[k] = value
         if value not in (None, "", []):
             result[k] = value
+    if c["engine"] == "moss":
+        for k, value in MOSS_DEFAULTS.items():
+            if c[k] != value:
+                raise ValueError(f"MOSS-Image 当前仅支持 {k} = {value}")
+        if type(result.get("max_train_steps")) is not int:
+            raise ValueError("max_train_steps 必须为正整数")
+        result.update(output_dir="lora", logging_dir="logs", caption_extension=".txt")
     return result
 
 
@@ -141,6 +160,11 @@ def check(c, a):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
+    if c["engine"] == "moss":
+        # Applying the online fix to Heal or weights with the fix baked in is incorrect.
+        for key, name in MOSS_FILES.items():
+            require(not c[key] or Path(c[key]).name.lower() == name, f"MOSS-Image 请选择 {name}")
+        return
     for k in ("output_dir", "logging_dir"):
         require(re.fullmatch(r"[\w-]+(?:/[\w-]+)*", a.get(k, "")), f"{k} 请填写相对目录，仅使用字母、数字、汉字、短横线或下划线")
     require(re.fullmatch(r"\.[a-zA-Z0-9_-]+", a.get("caption_extension", "")), "标签扩展名示例 .txt 或 .caption")
@@ -216,6 +240,15 @@ def prompt(a, anima):
 def compile_options(c):
     a = active(c)
     check(c, a)
+    if c["engine"] == "moss":
+        settings = {k: c[k] for k in BASIC if k not in ("resolution", "max_train_epochs")}
+        settings.update(model_train_type="moss-lora", output_name=c["output_name"], max_train_steps=a["max_train_steps"],
+                        mixed_precision="fp16", fp16_fix="online", network_train_unet_only=True,
+                        cache_latents=True, cache_text_encoder_outputs=True, gradient_checkpointing=True)
+        dataset = dict(batch_size=c["train_batch_size"], resolution=c["resolution"],
+                       enable_bucket=True, bucket_no_upscale=True)
+        subset = dict(caption_extension=a["caption_extension"], num_repeats=c["dataset_repeats"])
+        return settings, dataset, subset, a
     anima = c["engine"] == "anima"
     dataset = {k: v for k, v in a.items() if k in DATA}
     dataset.update(batch_size=c["train_batch_size"], resolution=[c["resolution"], c["height"]] if c["height"] else c["resolution"])

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import job_sync
 import jobs
+import training
 
 
 REF = "me/lora-anima-20261221-144403-012345abcdef"
@@ -69,6 +70,19 @@ class JobSyncChecks(TestCase):
         offline = job_sync.sync()
         self.assertTrue(offline["warning"])
         self.assertEqual(offline["jobs"], [job])
+
+    def test_moss_step_config_restores_without_checkpoint_sync(self):
+        ref = self.row.ref = REF.replace("anima", "moss")
+        cfg = jobs.normalize(dict(engine="moss", model_ref="me/models", data_ref="me/images",
+                                  advanced={"max_train_steps": 7}, **training.MOSS_FILES))
+        nb, _ = jobs._generate(cfg, ref, count=3, timeout_seconds=900)
+        self.get.return_value = SimpleNamespace(metadata=SimpleNamespace(ref=ref, is_private=True),
+                                                blob=SimpleNamespace(source=json.dumps(nb)))
+        result = job_sync.sync()
+        self.assertFalse(result["warning"])
+        job, = result["jobs"]
+        self.assertEqual(job["cfg"], cfg)
+        self.assertNotIn("checkpoint_ref", job)
 
     def test_untrusted_source_is_not_executed_and_other_jobs_still_sync(self):
         bad_ref = REF.replace("144403", "144402")

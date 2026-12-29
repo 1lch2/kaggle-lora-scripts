@@ -94,7 +94,7 @@ def config():
     if local.is_file():
         weights = json.loads(local.read_text(encoding="utf8")).get(username, {})
     return dict(defaults=jobs.defaults(), username=username, weights=weights, schemas=training.SCHEMAS,
-                aliases=jobs.ALIASES)
+                aliases=jobs.ALIASES, moss_defaults=training.MOSS_DEFAULTS, moss_files=training.MOSS_FILES)
 
 
 @app.get("/api/quota")

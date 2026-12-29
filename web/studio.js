@@ -68,6 +68,8 @@ const dialog = $('#dialog'),
 const form = $('#training-form'),
   fields = form.elements
 let defaultCfg,
+  mossDefaults,
+  mossFiles,
   aliases,
   account,
   draftKey,
@@ -213,6 +215,11 @@ function applyConfig(data, count = 0) {
   cfg = { ...defaultCfg, ...migrateConfig(data), advanced: { ...data?.advanced } }
   imageCount = count
   engineDrafts = {}
+  renderConfig()
+  summary()
+}
+function renderConfig() {
+  if (cfg.engine === 'moss') Object.assign(cfg, mossDefaults)
   $('#parameter-query').value = ''
   drawParameters()
   for (const [key, v] of Object.entries(cfg)) {
@@ -222,7 +229,6 @@ function applyConfig(data, count = 0) {
     else field.value = key === 'height' && !v ? '' : String(v)
   }
   renderSlots()
-  summary()
 }
 function takeConfig() {
   for (const [key, v] of Object.entries(defaultCfg)) {
@@ -279,6 +285,11 @@ function renderSlots() {
   }
   const symbols = { data: 'images', model: 'cube', vae: 'layers', qwen3: 'file' }
   const sdxl = cfg.engine === 'sdxl'
+  const moss = cfg.engine === 'moss'
+  slots.qwen3 = moss ? 'Qwen3.5-9B 文本编码器' : 'Qwen3 文本编码器'
+  if (moss) {
+    for (const key of ['model', 'vae', 'qwen3']) hints[key] = '选择 ' + mossFiles[slotPaths[key]]
+  }
   for (const [key, label] of Object.entries(slots)) {
     const el = $('#slot-' + key)
     el.hidden = key === 'qwen3' && sdxl
@@ -317,12 +328,13 @@ function weightedSamples() {
 }
 function summary() {
   const p = parameterValues
+  const moss = cfg.engine === 'moss'
   const batch = cfg.train_batch_size * cfg.num_gpus * (p.gradient_accumulation_steps || 1)
-  const fixed = p.ui_custom_params?.match(/^\s*max_train_steps\s*=\s*(\d+)/m)
-  const steps = fixed ? Number(fixed[1]) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.max_train_epochs
+  const fixed = moss ? p.max_train_steps : p.ui_custom_params?.match(/^\s*max_train_steps\s*=\s*(\d+)/m)?.[1]
+  const steps = fixed != null ? Number(fixed) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.max_train_epochs
   const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
   $('#summary').innerHTML = pairs({
-    训练方式: (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
+    训练方式: moss ? 'MOSS-Image · LoRA' : (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
     训练图片: cfg.data_zip ? 'ZIP · 云端统计' : imageCount ? imageCount + ' 张' : cfg.data_ref ? '待核对' : '未选择',
     有效批量: batch || '—',
     预计总步数: steps && Number.isFinite(steps) ? (fixed ? '' : '≈ ') + steps.toLocaleString() : '—',
@@ -331,8 +343,9 @@ function summary() {
   $('#gpu-title').textContent = 'Tesla T4 × ' + cfg.num_gpus
   $('#hardware').textContent = cfg.num_gpus === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
   const sync = fields.namedItem('checkpoint_sync')
-  sync.disabled = !Object.hasOwn(defaultCfg, 'checkpoint_sync')
-  $('#checkpoint-hint').textContent = sync.disabled ? '请重启本机 WebUI 后刷新页面以启用此功能。'
+  sync.disabled = moss || !Object.hasOwn(defaultCfg, 'checkpoint_sync')
+  $('#checkpoint-hint').textContent = moss ? 'MOSS 仅在训练结束时保存，请从 Notebook Output 下载。'
+    : sync.disabled ? '请重启本机 WebUI 后刷新页面以启用此功能。'
     : !cfg.checkpoint_sync ? '关闭后仅通过 Notebook Output 获取权重。'
     : !save.length ? '当前只在训练结束时保存。请设置每几轮或每几步保存一次，才能中途下载。'
     : '每次保存后上传到本次任务的私有 Dataset。可在「任务记录」下载各版本。'
@@ -345,7 +358,8 @@ function summary() {
   if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
   if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
   if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
-  if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
+  if (moss) hints.push(`KohakuMossTrainer 实验版使用 Base 和 Qwen3.5 的 INT8 ConvRot 权重，开启 FP16 在线修正。按 1024 × 1024 目标面积分桶，缓存潜变量和文本，用 ${cfg.optimizer_type} 仅训练 DiT LoRA。`)
+  else if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
   $('#training-tips').hidden = !hints.length
   $('#training-tips').textContent = hints.join(' ')
   $('#hint').textContent =
@@ -377,7 +391,9 @@ $('#restore').onclick = () => {
     'lr_scheduler',
     'optimizer_type',
   ]
-  applyConfig({ ...cfg, ...Object.fromEntries(keys.map((k) => [k, defaultCfg[k]])) }, imageCount)
+  for (const key of keys) cfg[key] = key === 'advanced' ? {} : defaultCfg[key]
+  renderConfig()
+  summary()
   cacheDraft()
 }
 form.onsubmit = async (e) => {
@@ -393,7 +409,7 @@ form.onsubmit = async (e) => {
           cancel + btn('fill', '去选择', 'right', 'primary'),
         )
         $('#fill').onclick = () =>
-          openPicker({ 训练集: 'data', 底模: 'model', VAE: 'vae', Qwen3: 'qwen3' }[plan.missing[0]])
+          openPicker({ 训练集: 'data', 底模: 'model', VAE: 'vae', Qwen3: 'qwen3', 'Qwen3.5': 'qwen3' }[plan.missing[0]])
         return
       }
       if (cfg.use_pack && !pack?.ready) throw Error('请刷新运行环境状态或切换到在线安装')
@@ -442,7 +458,7 @@ async function presets() {
     '预设管理',
     `<div class="block"><div class="path-row"><label>预设名称<input id="preset-name" placeholder="例如 Anima 人物训练" maxlength="48" autofocus></label>${btn('save-preset', '保存当前配置', 'save', 'primary')}</div>
     <div>${names.length ? names.map((n, i) => `<div class="line row"><strong>${esc(n)}</strong><div class="actions">${btn('load' + i, '载入')}<button class="icon danger" id="del${i}" aria-label="删除预设 ${esc(n)}">${icon('trash')}</button></div></div>`).join('') : '<p class="muted">暂无本地预设</p>'}</div>
-    <div class="notice">预设使用 sd-scripts TOML 格式，工作台设置保存在注释中。跨机器使用时请核对模型和训练集路径。</div></div>`,
+    <div class="notice">${cfg.engine === 'moss' ? 'MOSS 预设供工作台复用，提交时自动转换成 KohakuMossTrainer 配置。' : '预设使用 sd-scripts TOML 格式，工作台设置保存在注释中。'}跨机器使用时请核对模型和训练集路径。</div></div>`,
     '<input id="import-file" type="file" accept=".toml" hidden>' +
       btn('import', '导入 TOML', 'upload') +
       btn('export', '导出当前预设', 'download'),
@@ -537,6 +553,8 @@ async function init() {
     const boot = await api('config')
     account = boot.username || '未登录'
     defaultCfg = boot.defaults
+    mossDefaults = boot.moss_defaults
+    mossFiles = boot.moss_files
     aliases = boot.aliases
     schemas = boot.schemas
     remoteWeights = migrateConfig(boot.weights)

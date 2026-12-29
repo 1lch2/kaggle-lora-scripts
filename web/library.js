@@ -152,15 +152,22 @@ function dataChoices(files) {
 }
 function pickFiles(key, ref, files, choices, manual = false) {
   const data = key === 'data'
+  const isPage = !dialog.open
+  const moss = !data && cfg.engine === 'moss'
   const items = data ? choices : files.filter((f) => /\.safetensors$/i.test(f.path))
-  if (key === 'qwen3') {
+  if (moss) {
+    for (const item of items) {
+      const name = item.path.split('/').pop().toLowerCase()
+      item.target = ['model', 'vae', 'qwen3'].find(k => mossFiles[slotPaths[k]] === name)
+    }
+  }
+  if (key === 'qwen3' && !moss) {
     for (const { path } of files.filter((f) => /(^|\/)config\.json$/.test(f.path))) {
       const prefix = path.slice(0, -11)
       if (items.some((f) => f.path.startsWith(prefix) && !f.path.slice(prefix.length).includes('/')))
         items.push({ path: prefix.slice(0, -1) || '.', dir: true })
     }
   }
-  const isPage = !dialog.open
   const choose = (field, item) => {
     remember(ref, data ? 'data' : 'model')
     setAsset(field, ref, item.path, item)
@@ -177,7 +184,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
     if (archives.length === 1 && !dirs.length) return choose(key, archives[0])
   }
   const selectField =
-    isPage && !data
+    isPage && !data && !moss
       ? `<label>用途<select id="model-kind">
     <option value="model">底模</option><option value="vae">VAE</option>
     ${cfg.engine === 'anima' ? '<option value="qwen3">Qwen3 文本编码器</option>' : ''}</select></label>`
@@ -186,6 +193,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
     data ? '选择整组、ZIP 或单个目录' : '选择模型权重',
     `<div class="block"><div class="muted">${esc(ref)} · 共 ${files.length} 个文件</div>
     ${selectField}
+    ${moss ? `<p class="notice">MOSS-Image 仅支持 Comfy-Org 的 ${esc(isPage ? Object.values(mossFiles).join('、') : mossFiles[slotPaths[key]])}。</p>` : ''}
     ${items.length > 6 ? '<label>搜索<input type="search" id="filter" placeholder="输入文件名或路径"></label>' : ''}
     <div class="choices">${
       items.length
@@ -197,7 +205,8 @@ function pickFiles(key, ref, files, choices, manual = false) {
                 : item.dir
                   ? '文本模型目录'
                   : bytes(item.bytes)
-              return `<button class="pick" ${item.missing ? 'disabled' : ''}>${icon(data || item.dir ? 'folder' : 'file')}<span>${esc(item.path === '.' ? '根目录' : item.path)}<small class="muted">${desc}</small></span>${icon('right')}</button>`
+              const disabled = item.missing || (moss && (!item.target || (!isPage && item.target !== key)))
+              return `<button class="pick" ${disabled ? 'disabled' : ''}>${icon(data || item.dir ? 'folder' : 'file')}<span>${esc(item.path === '.' ? '根目录' : item.path)}<small class="muted">${desc}</small></span>${icon('right')}</button>`
             })
             .join('')
         : `<p class="notice">没有找到${data ? '包含图片的目录' : '可用的 .safetensors 权重'}。若刚上传，请等待 Kaggle 处理完成后刷新。</p>`
@@ -209,7 +218,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
   )
   $('#back-source').onclick = () => (isPage ? dialog.close() : openPicker(key))
   const rows = $$('.pick', body)
-  rows.forEach((el, i) => (el.onclick = () => choose($('#model-kind')?.value || key, items[i])))
+  rows.forEach((el, i) => (el.onclick = () => choose(moss ? items[i].target : $('#model-kind')?.value || key, items[i])))
   if ($('#filter'))
     $('#filter').oninput = (e) =>
       rows.forEach(

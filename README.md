@@ -1,6 +1,6 @@
 # LoRA Studio · 用 Kaggle 训练 LoRA
 
-在本机浏览器里准备训练集、选择模型、配置 Anima 或 SDXL，交给 Kaggle 的私有 Notebook 训练。训练后端为 [LoRA Scripts Next / Kohya](https://github.com/wochenlong/lora-scripts-next/tree/26863d6df9e72b37f3abef2b21d619f9bb8a61ed)。本机不用安装 CUDA、PyTorch 或 Node，也不用复制别人的 Notebook。模型和图片需自备。
+在本机浏览器里准备训练集、选择模型，交给 Kaggle 的私有 Notebook 训练。Anima 和 SDXL 使用 [LoRA Scripts Next / Kohya](https://github.com/wochenlong/lora-scripts-next/tree/26863d6df9e72b37f3abef2b21d619f9bb8a61ed)，MOSS-Image 实验版使用 [KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer/tree/78416a26f947ea075feb1c4d48db5f069d515c02)。本机不用安装 CUDA、PyTorch 或 Node，也不用复制别人的 Notebook。模型和图片需自备。
 
 ## 第一次连接 Kaggle
 
@@ -32,6 +32,22 @@ uv pip install -r requirements-cli.txt
 3. **训练配置**　选引擎、训练集和权重，填写输出名，检查预计步数、卡数和时限。默认申请 T4 双卡，实际设备不足会停止，可改为单卡。在线安装需要联网。常用时可去「运行环境 → 用 CPU 构建」，等自己的私有环境 Dataset 就绪再切换。SDXL 仍需联网获取分词器。
 4. **提交训练**　确认挂载资源、联网状态和 GPU 时限后提交。工作台会在当前账号创建独立私有 Notebook。上传和提交期间保持工作台运行。提交成功后可关闭本机，云端会继续消耗配额。**提前停止请从「任务记录」打开对应 Kaggle Notebook，取消正在运行的版本并确认状态。**
 5. **查看结果**　在「任务记录」看日志，在「TensorBoard」看曲线。点击「查看 Output」，勾选权重、配置、样图等文件并下载。每次保存到项目 `output/` 下的独立目录，保留子目录结构，Kaggle 提供的 Notebook 日志会一并保存。
+
+## 在单张 T4 上训练 MOSS-Image
+
+选择「MOSS-Image」后，从已挂载的 Kaggle Dataset 选择下列 [Comfy-Org 权重](https://huggingface.co/Comfy-Org/MOSS-Image/tree/main)，保留原文件名。
+
+| 用途 | 文件名 |
+|---|---|
+| Base 底模 | `moss_image_base_int8_convrot.safetensors` |
+| 文本编码器 | `qwen3.5_9b_int8_convrot.safetensors` |
+| VAE | `flux2-vae_small.safetensors` |
+
+底模与文本编码器沿用 ConvRot INT8 权重。底模按 Kohaku 的 FP16 配方在线缩放残差，系数为 1/16。[Heal](https://huggingface.co/KBlueLeaf/MOSS-Image-heal) 和 [预先修正的权重](https://huggingface.co/KBlueLeaf/MOSS-Image-FP16-fixed) 无需重复缩放，当前入口不接收这两种文件。
+
+使用同名 TXT 标签，支持平铺目录、分组和 ZIP。每张图按原始比例调整到约 1024 × 1024 的面积，小图不放大。分组前缀影响图片的采样权重。按最大训练步数结束，默认 20 步，仅供验证流程。可修改步数、Rank、Alpha、学习率和随机种子。
+
+Notebook 在线安装独立环境，依次缓存文本、缓存潜变量、训练 DiT LoRA。使用一张 T4、batch size 1 和 AdamW8bit。每步记录指标，每 5 秒采集 GPU 数据。训练结束后可在 Output 下载 `export/<输出名>-comfy.safetensors` 和 `metrics.jsonl`。当前不支持环境包、双卡、训练中预览和中途权重同步。MOSS 的 TOML 用于工作台预设和任务复用，实际运行时转换为 KohakuMossTrainer 的原生配置。
 
 ## 查看 GPU 性能
 

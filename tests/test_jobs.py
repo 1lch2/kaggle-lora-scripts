@@ -425,12 +425,13 @@ class JobChecks(TestCase):
         def page(req):
             self.assertEqual((req.user_name + "/" + req.kernel_slug, req.version_label), (ref, "v3"))
             names = (["lora/a.toml", "../escape.log", "../steps-rank0.jsonl"] if not req.page_token
-                     else ["lora/b.safetensors", "lora/steps-rank1.jsonl"])
+                     else ["lora/b.safetensors", "lora/steps-rank1.jsonl", "lora/metrics.jsonl"])
             return SimpleNamespace(files=[SimpleNamespace(file_name=n) for n in names],
                                    next_page_token="" if req.page_token else "more", log="")
         listing.side_effect = page
         self.assertEqual(jobs.outputs(ref), dict(state="RUNNING", has_log=False,
-                                                files=["lora/a.toml", "lora/b.safetensors", "lora/steps-rank1.jsonl"]))
+                                                files=["lora/a.toml", "lora/b.safetensors", "lora/metrics.jsonl",
+                                                       "lora/steps-rank1.jsonl"]))
         self.assertEqual(listing.call_count, 2)
         self.api.kernels_output.assert_not_called()
 

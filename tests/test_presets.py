@@ -3,9 +3,35 @@ import tomllib
 
 import jobs
 import presets
+import training
 
 
 class PresetChecks(TestCase):
+    def test_moss_steps_and_group_repeats_survive_preset_edits(self):
+        cfg = jobs.normalize(dict(engine="moss", model_ref="me/models", data_ref="me/photos",
+            data_groups=[dict(name="1_low", count=2, repeats=1), dict(name="3_high", count=1, repeats=3)],
+            **training.MOSS_FILES))
+        text = presets.dumps(cfg)
+        self.assertEqual(presets.loads(text), cfg)
+        plan = jobs.preview(presets.loads(text.replace("max_train_steps = 20", "max_train_steps = 7")))
+        self.assertFalse(plan["missing"])
+        settings = tomllib.loads(plan["toml"])
+        self.assertEqual(settings["max_train_steps"], 7)
+        self.assertNotIn("max_train_epochs", settings)
+        data = tomllib.loads(plan["dataset_toml"])["datasets"][0]
+        self.assertEqual([s["num_repeats"] for s in data["subsets"]], [1, 3])
+        # Without Studio's launch comment, a Qwen input must not select Anima.
+        plain = presets.loads(text.split("# LoRA Studio:")[0])
+        self.assertEqual(plain["engine"], "moss")
+
+    def test_moss_rejects_incompatible_weights_and_ignored_options(self):
+        for changes in (dict(pretrained_model_name_or_path="moss_image_heal_int8_convrot.safetensors"),
+                        dict(qwen3="qwen3.safetensors"), dict(vae="sdxl.safetensors"), dict(num_gpus=2),
+                        dict(checkpoint_sync=True), dict(use_pack=True), dict(advanced={"enable_preview": True}),
+                        dict(advanced={"max_train_steps": ""}), dict(advanced={"max_train_steps": 0})):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                jobs.preview(dict(engine="moss", **changes))
+
     def test_legacy_output_recompiles_without_duplicate_prodigy_args(self):
         text = """
 network_module = "networks.lora_anima"

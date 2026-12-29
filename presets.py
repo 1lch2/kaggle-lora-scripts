@@ -1,4 +1,4 @@
-"""Flat sd-scripts TOML with optional Studio launch metadata in a comment."""
+"""Flat training TOML with optional Studio launch metadata in a comment."""
 import json
 import tomllib
 from pathlib import PurePosixPath
@@ -86,6 +86,8 @@ def loads(text):
     c = jobs.defaults()
     if comment:
         c.update(jobs.migrate_config(json.loads(comment[len(STUDIO_PREFIX):])))
+    elif fields.get("model_train_type") == "moss-lora":
+        c.update(training.MOSS_DEFAULTS, engine="moss")
     elif "qwen3" not in fields and fields.get("network_module") in ("networks.lora", "networks.dylora", "networks.oft"):
         c["engine"] = "sdxl"
     for key in (set(training.BASIC) - {"resolution"}) | {"output_name", "dataset_repeats"}:
@@ -106,7 +108,7 @@ def loads(text):
             path = fields.pop(key)
             if not runtime or str(path).startswith(_MOUNT):
                 _load_path(c, key, path)
-    if comment:
+    if comment or c["engine"] == "moss":
         # Preserve inactive UI branches and generated arguments. Explicit TOML edits win.
         c = jobs.normalize(c)
         original = _flat(c)
