@@ -29,25 +29,31 @@ uv pip install -r requirements-cli.txt
 
 1. **训练集**　准备同名图片与 UTF-8 标签，例如 `001.png` 和 `001.txt`。选择 ZIP 后核对文件名和大小，确认后原包上传到新的私有 Dataset，包内所有文件都会上传。本机不解压或筛选。训练配置中选择该 ZIP，Notebook 会解压、检查图文配对，按 `1_low/`、`3_high/` 等目录前缀设置每轮重复次数。需要预览缩略图、标签并勾选部分图片时，请选择文件夹。
 2. **模型库**　上传自己的 `.safetensors` 文件或目录。Anima 需要底模、VAE、Qwen3，SDXL 可先选底模。上传前核对素材授权和隐私，原图可能包含元数据。等待 Kaggle 处理完成后刷新。已有资源可跳过上传，直接在「训练配置」粘贴有权访问的 Dataset 链接或 `owner/slug` 并选文件。Kaggle Models 不能直接挂载。
-3. **训练配置**　选引擎、训练集和权重，填写输出名，检查预计步数、卡数和时限。默认申请 T4 双卡，实际设备不足会停止，可改为单卡。在线安装需要联网。常用时可去「运行环境 → 用 CPU 构建」，等自己的私有环境 Dataset 就绪再切换。SDXL 仍需联网获取分词器。
+3. **训练配置**　选引擎、训练集和权重，填写输出名，检查预计步数、卡数和时限。Anima 和 SDXL 默认申请 T4 双卡，也可改为单卡。MOSS 使用一张 T4。在线安装需要联网。常用时可去「运行环境 → 用 CPU 构建」，等自己的私有环境 Dataset 就绪再切换。SDXL 仍需联网获取分词器。
 4. **提交训练**　确认挂载资源、联网状态和 GPU 时限后提交。工作台会在当前账号创建独立私有 Notebook。上传和提交期间保持工作台运行。提交成功后可关闭本机，云端会继续消耗配额。**提前停止请从「任务记录」打开对应 Kaggle Notebook，取消正在运行的版本并确认状态。**
 5. **查看结果**　在「任务记录」看日志，在「TensorBoard」看曲线。点击「查看 Output」，勾选权重、配置、样图等文件并下载。每次保存到项目 `output/` 下的独立目录，保留子目录结构，Kaggle 提供的 Notebook 日志会一并保存。
 
 ## 在单张 T4 上训练 MOSS-Image
 
-选择「MOSS-Image」后，从已挂载的 Kaggle Dataset 选择下列 [Comfy-Org 权重](https://huggingface.co/Comfy-Org/MOSS-Image/tree/main)，保留原文件名。
+在「训练配置」选择「MOSS」，再从自己的 Kaggle Dataset 选择下列 [Comfy-Org 权重](https://huggingface.co/Comfy-Org/MOSS-Image/tree/main)，保留原文件名。
 
 | 用途 | 文件名 |
 |---|---|
-| Base 底模 | `moss_image_base_int8_convrot.safetensors` |
+| Base 底模（二选一） | `moss_image_base_bf16.safetensors` 或 `moss_image_base_int8_convrot.safetensors` |
 | 文本编码器 | `qwen3.5_9b_int8_convrot.safetensors` |
 | VAE | `flux2-vae_small.safetensors` |
 
-底模与文本编码器沿用 ConvRot INT8 权重。底模按 Kohaku 的 FP16 配方在线缩放残差，系数为 1/16。[Heal](https://huggingface.co/KBlueLeaf/MOSS-Image-heal) 和 [预先修正的权重](https://huggingface.co/KBlueLeaf/MOSS-Image-FP16-fixed) 无需重复缩放，当前入口不接收这两种文件。
+推荐选用 BF16 底模文件，T4 上使用 FP16 计算。也可选用占用更低的 ConvRot INT8 底模。两者都按 Kohaku 的 FP16 配方在线缩放残差，系数为 1/16。[Heal](https://huggingface.co/KBlueLeaf/MOSS-Image-heal) 和 [预先修正的权重](https://huggingface.co/KBlueLeaf/MOSS-Image-FP16-fixed) 无需重复缩放，当前入口不接收这两种文件。文本编码器只用于预缓存，训练时只更新 DiT 的 LoRA。
 
-使用同名 TXT 标签，支持平铺目录、分组和 ZIP。每张图按原始比例调整到约 1024 × 1024 的面积，小图不放大。分组前缀影响图片的采样权重。按最大训练步数结束，默认 20 步，仅供验证流程。可修改步数、Rank、Alpha、学习率和随机种子。
+使用同名 TXT 标签，支持平铺目录、分组和 ZIP。分组前缀影响采样权重。目标分辨率可选 256–1024，步长 64，默认 1024。按原图比例调整至目标面积，小图不放大。单卡 batch size 固定为 1，优化器使用 AdamW8bit。**最大训练步数默认 20，正式训练前请按需调整。** 每步对应一次优化器更新，梯度累积设为 4 时，每步使用 4 个样本。
 
-Notebook 在线安装独立环境，依次缓存文本、缓存潜变量、训练 DiT LoRA。使用一张 T4、batch size 1 和 AdamW8bit。每步记录指标，每 5 秒采集 GPU 数据。训练结束后可在 Output 下载 `export/<输出名>-comfy.safetensors` 和 `metrics.jsonl`。当前不支持环境包、双卡、训练中预览和中途权重同步。MOSS 的 TOML 用于工作台预设和任务复用，实际运行时转换为 KohakuMossTrainer 的原生配置。
+「更多训练参数」支持梯度累积、学习率预热、梯度裁剪、权重衰减、时间步采样、损失函数、文本丢弃和水平翻转。TXT 可选逗号分隔的标签或自然语言。标签模式还可设置打乱、首部保留、逐标签丢弃和缓存份数。打乱和丢弃在缓存时生成变体，份数越多，文本编码耗时越长。MOSS 预设和任务复用沿用工作台 TOML，提交时转换成 KohakuMossTrainer 的原生配置。
+
+在「训练配置」切换到 MOSS 后，可到「运行环境」用 CPU 构建独立的私有 MOSS 环境包。包就绪后，在训练配置中选择私有环境 Dataset 即可离线运行。权重和训练集单独挂载。若当前账号已有同版本的私有 T4 编译缓存，工作台会自动挂载，Notebook 会检查环境清单和缓存摘要。缺少缓存或环境版本不匹配时按需编译。也可保留在线安装。
+
+Notebook 依次缓存文本、缓存潜变量、训练 DiT LoRA。可在「性能监控」查看每 5 秒的 GPU 采样，在「TensorBoard」查看每步的损失、学习率、数值稳定性、训练速度和 PyTorch 显存。Output 包含 `metrics.jsonl`。Notebook 的 TensorBoard 可用时，还会生成 `logs/events.out.tfevents.*`，可下载后在本地 TensorBoard 打开。
+
+默认只在训练结束时导出 `export/<输出名>-comfy.safetensors`。在「保存与导出」设置每隔多少步保存、保留最近几份检查点，训练完成后可从 Output 的 `checkpoints/` 目录下载对应 LoRA。当前不支持双卡、训练中预览和中途权重同步。
 
 ## 查看 GPU 性能
 
@@ -61,7 +67,7 @@ Notebook 在线安装独立环境，依次缓存文本、缓存潜变量、训�
 
 从 Output 下载每个进程的 `steps-rank0.jsonl` 和 `steps-rank1.jsonl`（双卡）。每次梯度同步记录一行，包括步号、累积批次数、最后一个小批次的损失、是否跳过更新和各阶段的主机耗时。计时包含等待，GPU 异步执行时无法据此推算算子的耗时。若训练器版本不匹配，Notebook 会提示并使用原训练入口。
 
-## 训练中下载权重和提前停训
+## Anima 和 SDXL 训练中下载权重和提前停训
 
 1. 在「运行计划」保持 **同步中途权重** 开启，确认保存间隔，例如每 1 轮保存一次。只在训练结束时保存的配置无法提前取得权重。同步需要联网，使用私有环境包也一样。关闭同步后仍可使用常规 Output。
 2. 提交前核对账号。每个新任务首次保存时会在该账号下创建一个私有 Kaggle Dataset，名称为任务标识加 `-ckpt`。Notebook 在后台上传当次 LoRA 权重和 SHA-256 校验文件，每次保存生成一个版本，旧版本保留并占用存储空间。训练图片、优化器状态和日志不随权重同步。本机工作台可以关闭。
@@ -76,7 +82,7 @@ Notebook 在线安装独立环境，依次缓存文本、缓存潜变量、训�
 
 登录同一账号后，工作台会在启动和点击「任务记录 → 刷新任务」时同步云端训练 Notebook，按任务 ID 合并到本机 `.local/jobs/`。已有记录保留原提交版本。同步失败时保留本地记录。新提交的任务可跨机器复用配置，旧任务缺少完整配置时仍可查看状态、日志、训练曲线和 Output。
 
-「预设管理 → 导出当前预设」生成一份 sd-scripts TOML，含训练参数、分辨率和训练集路径。工作台专用设置保存在注释中。换训练器时请重新核对模型、训练集和输出路径，ZIP 解压、分组重复次数及 Kaggle 运行设置需要在目标环境确认。云端执行仍使用单独的 `dataset.toml` 描述实际挂载目录。
+「预设管理 → 导出当前预设」会将训练参数、分辨率和训练集路径写入 TOML。Anima 和 SDXL 采用 sd-scripts 格式，MOSS 预设供工作台复用。工作台专用设置保存在注释中。换训练器时请重新核对模型、训练集和输出路径，ZIP 解压、分组重复次数及 Kaggle 运行设置需要在目标环境确认。Notebook 另存一份 `dataset.toml` 描述实际挂载目录。
 
 「导入 TOML」支持旧版工作台预设和项目生成的 `train.toml`、`train-sd-scripts.toml`。历史 Output 缺少训练集设置时，请重新选择训练集并核对分辨率和重复次数。草稿保存在当前浏览器，预设保存在本机。共享电脑时建议使用独立系统账户和项目目录。
 
