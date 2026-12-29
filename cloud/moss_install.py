@@ -1,8 +1,9 @@
 """Private, disposable KohakuMossTrainer install for a single Kaggle T4."""
-import tempfile
+
 
 REV = "78416a26f947ea075feb1c4d48db5f069d515c02"
-BASE = Path(tempfile.mkdtemp(prefix="moss-"))
+BASE = Path("/tmp") / ("moss-" + REV[:12])
+BASE.mkdir(mode=0o700, exist_ok=True)
 REPO = BASE / ("KohakuMossTrainer-" + REV)
 ENV = dict(os.environ, UV_CACHE_DIR=str(BASE / "uv-cache"), HF_HOME=str(BASE / "hf"),
            PYTHONUNBUFFERED="1", PYTHONNOUSERSITE="1", CUDA_VISIBLE_DEVICES="0",
@@ -22,7 +23,11 @@ def run(args, on_line=None):
             raise subprocess.CalledProcessError(process.returncode, args)
 
 
-print(subprocess.check_output(["nvidia-smi"], text=True), flush=True)
+venv = BASE / "venv"
+PYTHON = str(venv / "bin/python")
+ENV["PATH"] = str(venv / "bin") + os.pathsep + ENV["PATH"]
+
+# Install online
 archive = BASE / "trainer.zip"
 with urllib.request.urlopen(f"https://codeload.github.com/KohakuBlueleaf/KohakuMossTrainer/zip/{REV}",
                             timeout=120) as response, archive.open("wb") as dest:
@@ -34,13 +39,13 @@ with zipfile.ZipFile(archive) as source:
 tools = BASE / "tools"
 run([sys.executable, "-m", "pip", "install", "-q", "--target", str(tools), "uv==0.10.8"])
 uv = str(tools / "bin/uv")
-venv = BASE / "venv"
-PYTHON = str(venv / "bin/python")
 run([uv, "venv", "--python", "3.12", str(venv)])
-ENV["PATH"] = str(venv / "bin") + os.pathsep + ENV["PATH"]
 pip = [uv, "pip", "install", "--python", PYTHON]
 run(pip + ["torch==2.13.0", "torchvision==0.28.0", "--index-url", "https://download.pytorch.org/whl/cu126"])
 run(pip + ["-e", ".[cuda]"])
+
+# Verify T4
+print(subprocess.check_output(["nvidia-smi"], text=True), flush=True)
 run([PYTHON, "-c", """import torch
 print('KohakuMossTrainer', torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))
 assert torch.cuda.device_count() == 1 and torch.cuda.get_device_capability(0) == (7, 5)
