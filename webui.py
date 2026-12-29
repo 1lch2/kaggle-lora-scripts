@@ -20,6 +20,7 @@ import assets
 import env_pack
 import jobs
 import job_sync
+import moss_pack
 import presets
 import training
 from cloud.data_layout import training_choices
@@ -94,7 +95,8 @@ def config():
     if local.is_file():
         weights = json.loads(local.read_text(encoding="utf8")).get(username, {})
     return dict(defaults=jobs.defaults(), username=username, weights=weights, schemas=training.SCHEMAS,
-                aliases=jobs.ALIASES, moss_defaults=training.MOSS_DEFAULTS, moss_files=training.MOSS_FILES)
+                aliases=jobs.ALIASES, moss_defaults=training.MOSS_DEFAULTS, moss_files=training.MOSS_FILES,
+                moss_dit_files=training.MOSS_DIT_FILES)
 
 
 @app.get("/api/quota")
@@ -114,16 +116,25 @@ def quota():
                 total=q.total_time_allowed.total_seconds(), refresh=refresh.isoformat() if refresh else None)
 
 
+def environment_pack():
+    engine = request.args.get("engine")
+    if engine == "moss":
+        return moss_pack
+    if engine in (None, "anima", "sdxl"):
+        return env_pack
+    abort(400)
+
+
 @app.get("/api/environment")
 def environment():
-    return env_pack.status()
+    return environment_pack().status()
 
 
 @app.post("/api/environment")
 def build():
     if request.json.get("confirm") != "CPU":
         abort(400)
-    return env_pack.build()
+    return environment_pack().build()
 
 
 @app.get("/api/sources")

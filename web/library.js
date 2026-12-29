@@ -12,7 +12,7 @@ function remember(ref, kind) {
 async function loadSources(refresh = false) {
   if (!sourcePromise && (!sourceList || refresh)) {
     sourcePromise = api('sources')
-      .then((list) => (sourceList = list.filter(item => !/\/lora-next-runtime-[a-f0-9]{12}$/.test(item.ref))))
+      .then((list) => (sourceList = list.filter(item => !/\/(?:lora-next-runtime|moss-runtime|moss-t4-kernels)-[a-f0-9]{12}$/.test(item.ref))))
       .finally(() => (sourcePromise = null))
   }
   return sourcePromise || sourceList
@@ -158,7 +158,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
   if (moss) {
     for (const item of items) {
       const name = item.path.split('/').pop().toLowerCase()
-      item.target = ['model', 'vae', 'qwen3'].find(k => mossFiles[slotPaths[k]] === name)
+      item.target = Object.keys(mossFiles).find(k => mossFiles[k].includes(name))
     }
   }
   if (key === 'qwen3' && !moss) {
@@ -193,7 +193,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
     data ? '选择整组、ZIP 或单个目录' : '选择模型权重',
     `<div class="block"><div class="muted">${esc(ref)} · 共 ${files.length} 个文件</div>
     ${selectField}
-    ${moss ? `<p class="notice">MOSS-Image 仅支持 Comfy-Org 的 ${esc(isPage ? Object.values(mossFiles).join('、') : mossFiles[slotPaths[key]])}。</p>` : ''}
+    ${moss ? `<p class="notice">MOSS-Image 仅支持 Comfy-Org 的 ${esc(isPage ? Object.values(mossFiles).flat().join('、') : mossFiles[key].join(' 或 '))}。</p>` : ''}
     ${items.length > 6 ? '<label>搜索<input type="search" id="filter" placeholder="输入文件名或路径"></label>' : ''}
     <div class="choices">${
       items.length

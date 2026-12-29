@@ -28,14 +28,18 @@ class MossNotebookChecks(TestCase):
                 out.writestr(f"wrapped/{group}/example.txt", "caption")
         cfg = jobs.normalize(dict(engine="moss", data_ref="me/photos", data_zip=True,
             train_data_dir="images.zip", model_ref="me/weights", **training.MOSS_FILES,
-            advanced={"max_train_steps": 8}, network_dim=4, network_alpha=2, learning_rate=0.0002))
+            resolution=768, lr_scheduler="cosine", network_dim=4, network_alpha=2, learning_rate=0.0002,
+            advanced=dict(max_train_steps=8, lr_warmup_steps=2, gradient_accumulation_steps=2,
+                          weight_decay=0.02, max_grad_norm=0.75, timestep_sampling="uniform", loss_type="huber",
+                          save_every_n_steps=4, keep_last=1, flip_aug=True, caption_dropout_rate=0,
+                          shuffle_caption=True, keep_tokens=1, caption_tag_dropout_rate=0.1, caption_variants=3)))
         notebook, meta = jobs._generate(cfg, "me/test-moss")
         self.assertEqual(meta["dataset_sources"], ["me/photos", "me/weights"])
         self.assertTrue(meta["is_private"] and meta["enable_internet"])
         cells = {cell.id: cell.source for cell in notebook.cells}
         repo = root / "trainer"
         (repo / "configs").mkdir(parents=True)
-        scope = dict(BASE=root, REPO=repo)
+        scope = dict(BASE=root, REPO=repo, staged_weights={})
         exec(cells["parameters"].replace('"/kaggle/input"', repr(str(root))), scope)
         with patch("tempfile.tempdir", str(root)):
             exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
@@ -47,6 +51,15 @@ class MossNotebookChecks(TestCase):
         with patch.dict(sys.modules, kohakuengine=SimpleNamespace(use_config=lambda _: None)):
             exec((configs / "studio.py").read_text(encoding="utf8"), train)
         self.assertEqual((train["STEPS"], train["DIM"], train["ALPHA"], train["LR"]), (8, 4, 2, 0.0002))
+        self.assertEqual(train["TARGET_AREA"], 768 ** 2)
+        self.assertEqual(train["SCHEDULE"], dict(mode="cosine", warmup=2, end=-1))
+        self.assertEqual((train["GRAD_ACC"], train["GRAD_CLIP"], train["WEIGHT_DECAY"]), (2, 0.75, 0.02))
+        self.assertEqual((train["TIMESTEP"], train["TIMESTEP_KWARGS"], train["LOSS"]), ("uniform", {}, "huber"))
+        self.assertEqual((train["SAVE_EVERY"], train["KEEP_LAST"], train["SAVE_FORMAT"]), (4, 1, "comfy"))
+        self.assertTrue(train["CHECKPOINT_EXPORT"])
+        self.assertFalse(train["FINAL_CHECKPOINT"])
+        self.assertEqual(train["CAPTION"], dict(template="tags", shuffle=True, keep_first=1, tag_dropout=0.1))
+        self.assertEqual((train["TEXT_DROP"], train["CAPTION_VARIANTS"], train["FLIP"]), (0, 3, True))
         data = Path(train["DATASETS"][0]["path"])
         self.assertEqual({p.name for p in data.iterdir()}, {"1_group0", "3_group1"})
         for prefix, name in (("1_group0", "1_low"), ("3_group1", "3_high")):

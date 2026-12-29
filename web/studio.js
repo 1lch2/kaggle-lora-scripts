@@ -74,7 +74,7 @@ let defaultCfg,
   account,
   draftKey,
   quota,
-  pack,
+  runtime,
   page,
   cfg,
   imageCount = 0,
@@ -212,14 +212,15 @@ function migrateConfig(data) {
   return result
 }
 function applyConfig(data, count = 0) {
-  cfg = { ...defaultCfg, ...migrateConfig(data), advanced: { ...data?.advanced } }
+  const defaults = data?.engine === 'moss' ? { ...defaultCfg, ...mossDefaults } : defaultCfg
+  cfg = { ...defaults, ...migrateConfig(data), advanced: { ...data?.advanced } }
   imageCount = count
   engineDrafts = {}
   renderConfig()
   summary()
 }
 function renderConfig() {
-  if (cfg.engine === 'moss') Object.assign(cfg, mossDefaults)
+  syncEnvironment()
   $('#parameter-query').value = ''
   drawParameters()
   for (const [key, v] of Object.entries(cfg)) {
@@ -288,7 +289,7 @@ function renderSlots() {
   const moss = cfg.engine === 'moss'
   slots.qwen3 = moss ? 'Qwen3.5-9B 文本编码器' : 'Qwen3 文本编码器'
   if (moss) {
-    for (const key of ['model', 'vae', 'qwen3']) hints[key] = '选择 ' + mossFiles[slotPaths[key]]
+    for (const [key, names] of Object.entries(mossFiles)) hints[key] = '选择 ' + names.join(' 或 ')
   }
   for (const [key, label] of Object.entries(slots)) {
     const el = $('#slot-' + key)
@@ -342,9 +343,13 @@ function summary() {
   })
   $('#gpu-title').textContent = 'Tesla T4 × ' + cfg.num_gpus
   $('#hardware').textContent = cfg.num_gpus === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
+  const {pack, error: packError} = runtime
+  const packState = packError ? '查询失败' : !pack ? '检查中' : pack.ready ? '已就绪' : states[pack.state] || pack.state
+  $('#pack-state').textContent = (moss ? 'MOSS' : 'Kohya') + ' 包 · ' + packState
+  fields.namedItem('use_pack').querySelector('[value="true"]').textContent = moss ? 'MOSS 私有环境 Dataset' : '私有环境 Dataset'
   const sync = fields.namedItem('checkpoint_sync')
   sync.disabled = moss || !Object.hasOwn(defaultCfg, 'checkpoint_sync')
-  $('#checkpoint-hint').textContent = moss ? 'MOSS 仅在训练结束时保存，请从 Notebook Output 下载。'
+  $('#checkpoint-hint').textContent = moss ? 'MOSS 不支持中途同步，任务结束后从 Notebook Output 下载。'
     : sync.disabled ? '请重启本机 WebUI 后刷新页面以启用此功能。'
     : !cfg.checkpoint_sync ? '关闭后仅通过 Notebook Output 获取权重。'
     : !save.length ? '当前只在训练结束时保存。请设置每几轮或每几步保存一次，才能中途下载。'
@@ -358,12 +363,12 @@ function summary() {
   if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
   if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
   if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
-  if (moss) hints.push(`KohakuMossTrainer 实验版使用 Base 和 Qwen3.5 的 INT8 ConvRot 权重，开启 FP16 在线修正。按 1024 × 1024 目标面积分桶，缓存潜变量和文本，用 ${cfg.optimizer_type} 仅训练 DiT LoRA。`)
+  if (moss) hints.push(`KohakuMossTrainer 按原图比例分桶，目标面积为 ${cfg.resolution} × ${cfg.resolution}，小图不放大。缓存 Qwen3.5 INT8 文本嵌入和潜变量，启用 FP16 在线修正，仅训练 DiT LoRA。单卡批量为 1，使用 ${cfg.optimizer_type}。每步指标见 TensorBoard。`)
   else if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
   $('#training-tips').hidden = !hints.length
   $('#training-tips').textContent = hints.join(' ')
   $('#hint').textContent =
-    cfg.use_pack && pack && !pack.ready ? '环境 Dataset 尚未就绪，请在运行环境页检查状态' : '确认提交后才会使用 GPU 配额'
+    cfg.use_pack && !pack?.ready ? '环境 Dataset 尚未就绪，请在运行环境页检查状态' : '确认提交后才会使用 GPU 配额'
 }
 form.oninput = (e) => {
   if (e.target.id === 'parameter-query') return filterParameters()
@@ -391,7 +396,8 @@ $('#restore').onclick = () => {
     'lr_scheduler',
     'optimizer_type',
   ]
-  for (const key of keys) cfg[key] = key === 'advanced' ? {} : defaultCfg[key]
+  const defaults = cfg.engine === 'moss' ? { ...defaultCfg, ...mossDefaults } : defaultCfg
+  for (const key of keys) cfg[key] = key === 'advanced' ? {} : defaults[key]
   renderConfig()
   summary()
   cacheDraft()
@@ -401,7 +407,9 @@ form.onsubmit = async (e) => {
   await busy(
     $('.submit'),
     async () => {
+      const env = runtime
       const plan = await api('preview', { cfg: takeConfig() })
+      if (env !== runtime) return
       if (plan.missing.length) {
         modal(
           '请先补全训练输入',
@@ -412,8 +420,10 @@ form.onsubmit = async (e) => {
           openPicker({ 训练集: 'data', 底模: 'model', VAE: 'vae', Qwen3: 'qwen3', 'Qwen3.5': 'qwen3' }[plan.missing[0]])
         return
       }
-      if (cfg.use_pack && !pack?.ready) throw Error('请刷新运行环境状态或切换到在线安装')
+      const {pack} = env
+      if (plan.cfg.use_pack && !pack?.ready) throw Error('请刷新运行环境状态或切换到在线安装')
       const q = await api('quota')
+      if (env !== runtime) return
       updateQuota(q)
       const remaining = (q.total - q.used - q.reserved) / 60
       if (remaining < 1) throw Error('GPU 配额不足 1 分钟')
@@ -425,7 +435,7 @@ form.onsubmit = async (e) => {
         '确认启动 T4 × ' + c.num_gpus + ' 训练',
         `<div class="block"><p class="notice">将在 ${esc(q.username)} 下创建新的私密 Notebook，开始后消耗本周 GPU 配额。关闭本地页面不会停止云端任务。</p>
       ${c.checkpoint_sync ? `<p>本次任务将在 ${esc(q.username)} 账号下新建一个私有 Kaggle Dataset。每次保存时仅上传 LoRA 权重和 SHA-256 校验文件，各版本会保留并占用存储空间。</p>` : ''}
-      <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? '私有环境 Dataset' : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
+      <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? pack.dataset : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
         '确认提交训练',
         async () => {
           const saved = await api('submit', { cfg: c, confirm: 'T4' })
@@ -445,7 +455,7 @@ async function showToml() {
   const p = await api('preview', { cfg: takeConfig() })
   modal(
     '训练配置预览',
-    `<div class="block"><p class="muted">云端按挂载位置解析路径。${p.stage ? '图文会暂存到可写临时目录。' : ''}可导入的本地预设请在「预设管理」中导出。</p>
+    `<div class="block"><p class="muted">云端按挂载位置解析路径。${p.cfg.engine === 'moss' ? 'MOSS 训练时会将以下参数转换成 KohakuMossTrainer 原生配置。' : ''}${p.stage ? '图文会暂存到可写临时目录。' : ''}可导入的本地预设请在「预设管理」中导出。</p>
     <h3>train.toml</h3><pre class="log" tabindex="0" aria-label="训练配置">${esc(p.toml)}</pre><h3>dataset.toml</h3>
     <pre class="log" tabindex="0" aria-label="数据集配置">${esc(p.dataset_toml)}</pre>${p.prompt ? '<h3>sample-prompts.txt</h3><pre class="log" tabindex="0">' + esc(p.prompt) + '</pre>' : ''}</div>`,
     '',
@@ -554,7 +564,7 @@ async function init() {
     account = boot.username || '未登录'
     defaultCfg = boot.defaults
     mossDefaults = boot.moss_defaults
-    mossFiles = boot.moss_files
+    mossFiles = { model: boot.moss_dit_files, vae: [boot.moss_files.vae], qwen3: [boot.moss_files.qwen3] }
     aliases = boot.aliases
     schemas = boot.schemas
     remoteWeights = migrateConfig(boot.weights)
@@ -570,7 +580,6 @@ async function init() {
     window.addEventListener('hashchange', route)
     route()
     refreshQuota()
-    refreshEnvironment()
     refreshJobs({ sync: true })
   } catch (e) {
     error(e)

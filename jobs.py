@@ -219,7 +219,7 @@ def mount(ref, rel):
     base = Path("/kaggle/input")
     # Kaggle supports both owner-scoped and legacy flat mount layouts.
     roots = [base / "datasets" / ref, base / ref]
-    if len({src for src, _ in INPUTS.values() if src.endswith("/" + slug)}) == 1:
+    if all(src == ref or not src.endswith("/" + slug) for src, _ in INPUTS.values()):
         roots.append(base / slug)
     for root in roots:
         if root.is_dir():
@@ -262,15 +262,12 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
     if c["engine"] == "moss":
         cells["provision"].source = snippets("moss_install.py")
         cells["preflight"].source = snippets("config_files.py", "moss_config.py") + (
-            "\nMOSS_RUN = prepare_moss(BASE, REPO, WORK, PATHS, PLAN, STUDIO_CONFIG)\n")
+            "\nMOSS_RUN = prepare_moss(BASE, REPO, WORK, PATHS, PLAN, STUDIO_CONFIG, staged_weights)\n")
         cells["train"].source = snippets("gpu_monitor.py", "moss_train.py")
     else:
         prepare = snippets("config_files.py", "prepare.py", "checkpoint_monitor.py",
                            "checkpoint_publish.py", "gpu_monitor.py")
         if c["engine"] == "anima":
-            stage = snippets("weight_stage.py")
-            cells["provision"].source = (stage + "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n"
-                                         + cells["provision"].source)
             prepare += "\n" + snippets("anima_runtime.py")
             profile = snippets("profile_step.py")
             prepare += f"\nSTEP_PROFILE = {profile!r}\n"
@@ -280,13 +277,23 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
     slug = ref.split("/")[1]
     meta = dict(id=ref, title=slug.replace("-", " "), language="python", kernel_type="notebook",
                 code_file="train.ipynb", is_private=True, enable_gpu=True, enable_tpu=False,
-                enable_internet=_internet(c), dataset_sources=sorted({r for r, _ in inputs.values()}),
+                enable_internet=_internet(c), dataset_sources=sorted({r for r, _ in inputs.values() if r}),
                 kernel_sources=[], competition_sources=[], model_sources=[])
     if c["use_pack"]:
-        import env_pack
-        if not env_pack.status()["ready"]:
+        if c["engine"] == "moss":
+            import moss_pack as runtime
+        else:
+            import env_pack as runtime
+        if not runtime.status()["ready"]:
             raise ValueError("环境包尚未就绪，请等待完成或改用在线安装")
-        env_pack.attach(nb, meta)
+        runtime.attach(nb, meta)
+    if c["engine"] in ("anima", "moss"):
+        provision = cells["provision"]
+        provision.source = (snippets("weight_stage.py") +
+                            "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n" +
+                            provision.source)
+        if c["engine"] == "moss":
+            provision.source += "\nstaged_weights = weight_stage.result() if weight_stage else {}\n"
     if plan["settings"].get("log_with") == "wandb":
         cells["provision"].source += '\nENV.pop("WANDB_DISABLED", None)\nENV["WANDB_MODE"] = "offline"'
     nbformat.validate(nb)
