@@ -2,7 +2,6 @@
 // The server uses the same ordered conditions when compiling the active training branch.
 let schemas, remoteWeights, parameterValues = {}, engineDrafts = {}
 const weightKeys = ['pretrained_model_name_or_path', 'model_ref', 'vae', 'vae_ref', 'qwen3', 'qwen3_ref']
-const adapterKey = () => cfg.engine === 'anima' ? 'lora_type' : 'network_module'
 const defaultParameter = (f) => f.defaultValue ?? (f.type === 'boolean' ? false : '')
 const parameterValue = (f) => cfg.advanced[f.key] ?? defaultParameter(f)
 
@@ -49,14 +48,25 @@ $('#parameter-groups').onclick = e => {
 function drawParameters() {
   const groups = schemas[cfg.engine]
   definitions = groups.flatMap(g => g.fields)
+  const moss = cfg.engine === 'moss'
+  $('#resolution-label').textContent = moss ? '目标分辨率' : '分辨率 · 宽'
+  fields.namedItem('resolution').max = moss ? 1024 : 2048
+  for (const [key, value] of Object.entries(mossDefaults)) {
+    if (key === 'resolution' || key === 'lr_scheduler') continue
+    if (moss) cfg[key] = value
+    const control = fields.namedItem(key)
+    control.disabled = moss
+    if (control.closest('.parameters')) control.closest('label').hidden = moss
+  }
   for (const key of ['optimizer_type', 'lr_scheduler']) {
     fields.namedItem(key).innerHTML = optionMarkup(definitions.find(f => f.key === key), cfg[key])
   }
-  const adapter = definitions.findIndex(f => f.key === adapterKey())
-  $('#adapter').innerHTML = parameterField(definitions[adapter], adapter, true)
+  const basicKey = {anima: 'lora_type', sdxl: 'network_module', moss: 'max_train_steps'}[cfg.engine]
+  const basic = definitions.findIndex(f => f.key === basicKey)
+  $('#adapter').innerHTML = parameterField(definitions[basic], basic, true)
   const opened = new Set($$('#parameter-groups details[open]').map(d => d.dataset.title))
   $('#parameter-groups').innerHTML = groups.map(g => {
-    const rows = g.fields.filter(f => !f.hidden && !f.managed && f.key !== adapterKey())
+    const rows = g.fields.filter(f => !f.hidden && !f.managed && f.key !== basicKey)
     if (!rows.length) return ''
     return `<details data-title="${esc(g.title)}" ${opened.has(g.title) ? 'open' : ''}>
       <summary><span>${esc(g.title)}</span><small></small></summary>
@@ -76,6 +86,10 @@ function syncParameters() {
     const input = $('#param-' + i)
     if (input) {
       input.disabled = !active || !!f.disabled
+      if (cfg.engine === 'moss') {
+        input.required = !!f.required
+        if (f.key === 'lr_warmup_steps') input.max = Math.max(0, values.max_train_steps - 1)
+      }
       const row = input.closest('[data-row]')
       if (row) row.dataset.active = String(active)
     }
@@ -134,11 +148,18 @@ function readParameter(el) {
 function switchEngine(old) {
   const saved = Object.fromEntries(weightKeys.map(k => [k, cfg[k]]))
   engineDrafts[old] = { ...saved, advanced: cfg.advanced }
+  // Anima and SDXL share the basic controls. Keep their values when trying MOSS.
+  if (old === 'moss' || cfg.engine === 'moss') {
+    const previous = old === 'moss' ? engineDrafts.moss : (engineDrafts.kohya = {})
+    const next = old === 'moss' ? engineDrafts.kohya : mossDefaults
+    for (const key of [...Object.keys(mossDefaults), 'network_dim', 'network_alpha', 'learning_rate', 'seed', 'use_pack', 'internet']) {
+      previous[key] = cfg[key]
+      cfg[key] = next?.[key] ?? defaultCfg[key]
+    }
+  }
   const empty = Object.fromEntries(weightKeys.map(k => [k, '']))
   Object.assign(cfg, engineDrafts[cfg.engine] || { ...empty, ...(cfg.engine === 'anima' ? remoteWeights : {}), advanced: {} })
-  $('#parameter-query').value = ''
-  drawParameters()
-  renderSlots()
+  renderConfig()
 }
 $('#anima-defaults').onclick = () => {
   Object.assign(cfg, remoteWeights)

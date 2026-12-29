@@ -17,23 +17,34 @@ const tag = (state) =>
 let historyItems = [],
   jobError,
   syncWarning,
-  envError,
   loadingHistory = false,
-  loadingEnv = false,
   logTimer
-async function refreshEnvironment() {
-  if (loadingEnv) return
-  loadingEnv = true
+function syncEnvironment() {
+  const endpoint = cfg.engine === 'moss' ? 'environment?engine=moss' : 'environment'
+  if (runtime?.endpoint === endpoint) return
+  runtime = { endpoint }
+  refreshEnvironment()
+}
+async function refreshEnvironment(build = false) {
+  const env = runtime
+  if (env.loading) {
+    if (build) throw Error('正在检查环境包，请稍后重试')
+    return
+  }
+  env.loading = true
   try {
-    pack = await api('environment')
-    envError = null
+    env.pack = await api(env.endpoint, build ? { confirm: 'CPU' } : undefined)
+    env.error = null
   } catch (e) {
-    envError = e.message
-    pack = null
+    if (build) throw e
+    env.error = e.message
+    env.pack = null
   } finally {
-    loadingEnv = false
-    summary()
-    if (page === 'env') renderEnv()
+    env.loading = false
+    if (env === runtime) {
+      summary()
+      if (page === 'env') renderEnv()
+    }
   }
 }
 function renderEnv() {
@@ -42,12 +53,18 @@ function renderEnv() {
   const q = quota
   const duration = (s) =>
     `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分 ${Math.floor(s % 60)} 秒`
+  const { pack, error: envError } = runtime
+  const moss = cfg.engine === 'moss'
+  const project = moss ? 'KohakuBlueleaf/KohakuMossTrainer' : 'wochenlong/lora-scripts-next'
+  const facts = moss
+    ? { 训练后端: 'KohakuMossTrainer', 运行时: 'Python 3.12 · CUDA 12.6', 依赖版本: 'PyTorch 2.13.0 · torchvision 0.28.0' }
+    : { 训练后端: 'Kohya / sd-scripts', 运行时: 'Python 3.10 · CUDA 12.8', 依赖版本: 'PyTorch 2.7.0 · xFormers 0.0.30' }
   const state = pack?.state
   $('#env').innerHTML = `<div class="stack"><div class="resource-grid">
     <article class="env-facts">
-      <div class="panel-title"><h2 data-icon>${icon('layers')}私有环境 Dataset</h2>${pack ? tag(state) : ''}</div>
+      <div class="panel-title"><h2 data-icon>${icon('layers')}${moss ? 'MOSS ' : ''}私有环境 Dataset</h2>${pack ? tag(state) : ''}</div>
       <p class="muted">${esc(envError || pack?.detail || '正在读取云端环境…')}</p>
-      <dl>${pairs({ 训练后端: 'Kohya / sd-scripts', 运行时: 'Python 3.10 · CUDA 12.8', 依赖版本: 'PyTorch 2.7.0 · xFormers 0.0.30', 构建资源: 'Kaggle CPU' })}</dl>
+      <dl>${pairs({ ...facts, 构建资源: 'Kaggle CPU' })}</dl>
       <div class="actions section-gap">${pack && ['ABSENT', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(state) ? btn('build', '用 CPU 构建', 'layers', 'primary') : ''}
       ${pack && state !== 'ABSENT' ? outLink(pack.url, '构建记录') : ''}
       ${pack?.ready && pack.dataset_url ? outLink(pack.dataset_url, '查看 Dataset') : ''}</div>
@@ -58,20 +75,19 @@ function renderEnv() {
     </article></div>
     <article class="block"><h2>会话与资源</h2>
       <p class="muted">配置、扫描与浏览均在本地执行。训练任务使用独立的私密 Notebook，开始训练前会检查本周剩余配额。任务结束后，云端释放 GPU。要提前终止，请从任务记录进入对应 Kaggle Notebook。</p>
-      <p class="muted">首次训练默认在线安装。经常训练可先用 CPU 构建私有环境 Dataset，就绪后在训练配置中切换环境来源。模型、分词器和训练数据需另行准备。</p>
+      <p class="muted">首次训练默认在线安装。Anima 和 SDXL 共用 Kohya 环境包，MOSS-Image 使用独立环境包。在「训练配置」切换引擎后，可在这里构建相应的私有环境 Dataset。模型、分词器和训练数据需另行准备。</p>
       <div class="actions">${outLink('https://www.kaggle.com/code', 'Kaggle Code')}
-      <a class="button" target="_blank" rel="noopener" href="https://github.com/wochenlong/lora-scripts-next">上游项目 ${icon('external')}</a></div>
+      <a class="button" target="_blank" rel="noopener" href="https://github.com/${project}">上游项目 ${icon('external')}</a></div>
     </article></div>`
   if ($('#build'))
     $('#build').onclick = () =>
       confirmAction(
-        '构建私有环境包',
-        '<p>使用 Kaggle CPU 会话下载并检查训练依赖，创建私有环境 Dataset。不会申请 GPU 或上传本地训练素材。</p>',
+        moss ? '构建 MOSS 私有环境包' : '构建私有环境包',
+        `<p>使用 Kaggle CPU 会话下载并检查训练依赖，创建私有环境 Dataset <strong>${esc(pack.dataset)}</strong>。不会申请 GPU 或上传本地训练素材。</p>`,
         '开始构建',
         async () => {
-          pack = await api('environment', { confirm: 'CPU' })
+          await refreshEnvironment(true)
           dialog.close()
-          renderEnv()
         },
       )
 }
@@ -84,6 +100,11 @@ function renderRecent() {
   if ($('#latest-metrics')) $('#latest-metrics').onclick = () => showMetrics(job)
 }
 const jobVersion = (job) => job.engine === 'check' ? '最新版本' : 'v' + esc(job.version)
+function jobDuration(job) {
+  if (job.engine !== 'moss') return esc(job.cfg.max_train_epochs ?? job.cfg.epochs) + ' 轮'
+  const steps = job.cfg.advanced?.max_train_steps ?? schemas.moss.flatMap(g => g.fields).find(f => f.key === 'max_train_steps').defaultValue
+  return esc(steps) + ' 步'
+}
 function renderJobs() {
   $('#header-tools').innerHTML = btn('refresh-jobs', '刷新任务', 'refresh')
   $('#refresh-jobs').disabled = loadingHistory
@@ -97,7 +118,7 @@ function renderJobs() {
           (job, i) => `<article>
       <div class="panel-title"><h2 class="task-name">${esc(job.name)}</h2>${tag(job.state)}</div>
       <p class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}${job.created ? ' · ' + dateText(job.created) : ''}</p>
-      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · T4 × ${esc(job.cfg.num_gpus || 1)} · ${job.cfg.data_zip ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${esc(job.cfg.max_train_epochs ?? job.cfg.epochs)} 轮 · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
+      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · T4 × ${esc(job.cfg.num_gpus || 1)} · ${job.cfg.data_zip ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${jobDuration(job)} · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
       ${job.detail ? `<p class="notice section-gap">${esc(job.detail)}</p>` : ''}
       <div class="section-gap actions">${btn('log' + i, '查看日志', 'code')}
         ${job.rejected ? '' : btn('metrics' + i, '训练曲线', 'chart')}
@@ -384,7 +405,7 @@ function viewLog(job) {
 dialog.addEventListener('close', () => clearTimeout(logTimer))
 setInterval(() => {
   if (document.hidden || !cfg) return
-  if (ongoing(pack?.state)) refreshEnvironment()
+  if (ongoing(runtime.pack?.state)) refreshEnvironment()
   if (historyItems.some((j) => ongoing(j.state))) {
     refreshJobs()
     refreshQuota()

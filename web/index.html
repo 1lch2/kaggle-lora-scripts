@@ -75,6 +75,7 @@
                     <div class="segmented">
                       <label><input type="radio" name="engine" value="anima" checked />Anima</label>
                       <label><input type="radio" name="engine" value="sdxl" />SDXL</label>
+                      <label><input type="radio" name="engine" value="moss" />MOSS</label>
                     </div>
                   </fieldset>
                   <label
@@ -98,7 +99,7 @@
                 </div>
                 <div class="fields parameters">
                   <label
-                    >分辨率 · 宽
+                    ><span id="resolution-label">分辨率 · 宽</span>
                     <span class="suffix"
                       ><input name="resolution" type="number" min="256" max="2048" step="64" required /><small
                         >px</small
@@ -165,7 +166,7 @@
                   <dl id="summary"></dl>
                   <label>训练卡数<select name="num_gpus"><option value="2">双卡 · T4 × 2</option><option value="1">单卡 · T4 × 1</option></select></label>
                   <label
-                    >环境来源<select name="use_pack">
+                    >环境来源 <small class="soft" id="pack-state"></small><select name="use_pack">
                       <option value="true">私有环境 Dataset</option>
                       <option value="false">在线安装</option>
                     </select></label

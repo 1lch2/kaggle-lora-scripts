@@ -9,7 +9,7 @@ import jobs
 
 
 _syncing = Lock()
-_slug = re.compile(r"lora-(anima|sdxl)-([0-9]{8}-[0-9]{6})-[a-f0-9]{12}")
+_slug = re.compile(r"lora-(anima|sdxl|moss)-([0-9]{8}-[0-9]{6})-[a-f0-9]{12}")
 
 
 def _parameters(source):

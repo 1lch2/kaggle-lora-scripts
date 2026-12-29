@@ -1,4 +1,4 @@
-"""Translate the pinned Kohya WebUI schemas into sd-scripts settings for Kaggle."""
+"""Translate Studio training options into validated Kaggle job settings."""
 import json
 import math
 from pathlib import Path
@@ -15,6 +15,59 @@ DATA = {"enable_bucket", "min_bucket_reso", "max_bucket_reso", "bucket_reso_step
 SUBSET = {"caption_extension", "shuffle_caption", "keep_tokens", "keep_tokens_separator", "flip_aug",
           "color_aug", "random_crop", "caption_dropout_rate", "caption_dropout_every_n_epochs",
           "caption_tag_dropout_rate"}
+# The MOSS adapter trains for a fixed step count. Epochs only exist in the shared Studio form.
+MOSS_DEFAULTS = dict(resolution=1024, height=0, train_batch_size=1, num_gpus=1, max_train_epochs=1,
+                     optimizer_type="AdamW8bit", lr_scheduler="constant", checkpoint_sync=False)
+MOSS_FILES = dict(pretrained_model_name_or_path="moss_image_base_bf16.safetensors",
+                  qwen3="qwen3.5_9b_int8_convrot.safetensors", vae="flux2-vae_small.safetensors")
+MOSS_DIT_FILES = (MOSS_FILES["pretrained_model_name_or_path"], "moss_image_base_int8_convrot.safetensors")
+
+
+def _moss_number(key, label, default, description="", **limits):
+    return dict(key=key, type="number", label=label, defaultValue=default, required=True,
+                description=description, conditions=[], min=0) | limits
+
+
+def _moss_choice(key, label, options):
+    return dict(key=key, type="string", label=label, defaultValue=next(iter(options)), conditions=[],
+                options=[dict(value=value, label=name) for value, name in options.items()])
+
+
+# KohakuMossTrainer is independent of the generated Kohya schemas.
+_tags = [dict(key="caption_template", value="tags")]
+SCHEMAS["moss"] = [
+    dict(title="训练与优化", fields=[
+        _moss_choice("optimizer_type", "优化器", {"AdamW8bit": "AdamW8bit"}),
+        _moss_choice("lr_scheduler", "学习率计划", {"constant": "恒定", "cosine": "余弦衰减"}),
+        _moss_number("max_train_steps", "最大训练步数", 20, "按优化器更新次数结束训练。", min=1),
+        _moss_number("gradient_accumulation_steps", "梯度累积步数", 1,
+                     "每次更新前累积的样本数，单卡 Batch Size 固定为 1。", min=1),
+        _moss_number("lr_warmup_steps", "学习率预热步数", 0, "须小于最大训练步数，0 关闭预热。"),
+        _moss_number("max_grad_norm", "梯度裁剪阈值", 1.0, "0 关闭梯度裁剪。", step=0.01),
+        _moss_number("weight_decay", "权重衰减", 0.01, step=0.001),
+        _moss_choice("timestep_sampling", "时间步采样",
+                     {"moss": "MOSS 默认", "uniform": "均匀分布", "logit_normal": "Logit-Normal"}),
+        _moss_choice("loss_type", "损失函数", {"mse": "MSE", "huber": "Huber", "l1": "L1"}),
+    ]),
+    dict(title="文本与图像", fields=[
+        _moss_choice("caption_template", "TXT 文本格式", {"tags": "逗号分隔的标签", "nl": "自然语言"}),
+        dict(key="shuffle_caption", type="boolean", label="打乱标签", defaultValue=False, conditions=_tags),
+        _moss_number("keep_tokens", "保留开头标签数", 0, "保留的标签不参与打乱和逐标签丢弃。", conditions=_tags),
+        _moss_number("caption_tag_dropout_rate", "单个标签丢弃概率", 0.0, max=1, step=0.01, conditions=_tags),
+        _moss_number("caption_variants", "每张图的标签缓存份数", 1,
+                     "打乱或丢弃标签时，训练从预先生成的多个版本中抽取。份数越多，缓存耗时越长。",
+                     min=1, conditions=_tags),
+        _moss_number("caption_dropout_rate", "整段文本丢弃概率", 0.1,
+                     "训练时改用空提示词嵌入的概率。", max=1, step=0.01),
+        dict(key="flip_aug", type="boolean", label="随机水平翻转", defaultValue=False, conditions=[],
+             description="额外缓存每张图片的水平翻转版本。"),
+    ]),
+    dict(title="保存与导出", fields=[
+        _moss_number("save_every_n_steps", "每隔多少步保存", 0,
+                     "0 仅导出最终 LoRA。开启后按步在 Notebook Output 保存检查点和对应 LoRA。"),
+        _moss_number("keep_last", "保留最近的检查点份数", 3, "按步保存时生效。0 保留全部，不影响最终 LoRA。"),
+    ]),
+]
 # Keep the old Kaggle profile for existing presets. Never write caches on a read-only mount.
 DEFAULTS = dict(mixed_precision="fp16", save_precision="fp16", save_every_n_epochs=1,
                 unet_lr="", text_encoder_lr="", network_train_unet_only=True, gradient_checkpointing=True,
@@ -130,10 +183,22 @@ def active(c):
             value = f["constValue"]
         else:
             value = supplied.get(k, f.get("defaultValue", False if f["type"] == "boolean" else ""))
+            if c["engine"] == "moss" and f["type"] == "number":
+                if value == "" or f.get("step", 1) == 1 and type(value) is not int:
+                    raise ValueError(f"请检查 {f['label']}（{k}）的格式和范围")
             validate(f, value)
         values[k] = value
         if value not in (None, "", []):
             result[k] = value
+    if c["engine"] == "moss":
+        for k, value in MOSS_DEFAULTS.items():
+            if k not in ("lr_scheduler", "resolution") and c[k] != value:
+                raise ValueError(f"MOSS-Image 当前仅支持 {k} = {value}")
+        if c["resolution"] > 1024:
+            raise ValueError("MOSS-Image 单张 T4 的目标分辨率上限为 1024")
+        if result["lr_warmup_steps"] >= result["max_train_steps"]:
+            raise ValueError("学习率预热步数必须小于最大训练步数")
+        result.update(output_dir="lora", logging_dir="logs", caption_extension=".txt")
     return result
 
 
@@ -141,6 +206,12 @@ def check(c, a):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
+    if c["engine"] == "moss":
+        # Applying the online fix to Heal or weights with the fix baked in is incorrect.
+        for key, name in MOSS_FILES.items():
+            names = MOSS_DIT_FILES if key == "pretrained_model_name_or_path" else (name,)
+            require(not c[key] or Path(c[key]).name.lower() in names, f"MOSS-Image 请选择 {' 或 '.join(names)}")
+        return
     for k in ("output_dir", "logging_dir"):
         require(re.fullmatch(r"[\w-]+(?:/[\w-]+)*", a.get(k, "")), f"{k} 请填写相对目录，仅使用字母、数字、汉字、短横线或下划线")
     require(re.fullmatch(r"\.[a-zA-Z0-9_-]+", a.get("caption_extension", "")), "标签扩展名示例 .txt 或 .caption")
@@ -216,6 +287,16 @@ def prompt(a, anima):
 def compile_options(c):
     a = active(c)
     check(c, a)
+    if c["engine"] == "moss":
+        settings = {k: c[k] for k in BASIC if k not in ("resolution", "max_train_epochs")}
+        settings.update({k: v for k, v in a.items() if k not in ("output_dir", "logging_dir", "caption_extension")})
+        settings.update(model_train_type="moss-lora", output_name=c["output_name"],
+                        mixed_precision="fp16", fp16_fix="online", network_train_unet_only=True,
+                        cache_latents=True, cache_text_encoder_outputs=True, gradient_checkpointing=True)
+        dataset = dict(batch_size=c["train_batch_size"], resolution=c["resolution"],
+                       enable_bucket=True, bucket_no_upscale=True)
+        subset = dict(caption_extension=a["caption_extension"], num_repeats=c["dataset_repeats"])
+        return settings, dataset, subset, a
     anima = c["engine"] == "anima"
     dataset = {k: v for k, v in a.items() if k in DATA}
     dataset.update(batch_size=c["train_batch_size"], resolution=[c["resolution"], c["height"]] if c["height"] else c["resolution"])

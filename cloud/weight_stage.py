@@ -1,4 +1,4 @@
-"""Overlap reads of standalone Anima weights with Notebook environment setup."""
+"""Overlap reads of standalone model weights with Notebook environment setup."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -62,7 +62,7 @@ def start_weight_stage(paths):
         if shutil.disk_usage(tempfile.gettempdir()).free < required:
             print("临时盘剩余空间不足以同时暂存权重和安装环境，使用原挂载文件", flush=True)
             return stage
-        stage.directory = tempfile.TemporaryDirectory(prefix="anima-weights-", ignore_cleanup_errors=True)
+        stage.directory = tempfile.TemporaryDirectory(prefix="lora-weights-", ignore_cleanup_errors=True)
         for key, src in sources.items():
             dest = Path(stage.directory.name) / key / src.name
             stage.copies[key] = stage.pool.submit(_copy_weight, src, dest)

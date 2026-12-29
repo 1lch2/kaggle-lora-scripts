@@ -57,8 +57,22 @@ function syncMetricJobs() {
   monitorMetrics(job)
 }
 
-const metricGroup = name => /loss/i.test(name) ? 0 : /^(lr|learning_rate)/i.test(name) ? 1 : 2
 const metricAxis = name => name.endsWith('/epoch_average') ? 'Epoch' : 'Step'
+
+const mossMetrics = new Map([
+  ['loss', [0, '损失']],
+  ['lr', [0, '学习率']],
+  ['grad_norm', [0, '梯度范数']],
+  ['loss_scale', [1, '损失缩放系数']],
+  ['skipped_steps', [1, '累计跳步数']],
+  ['nonfinite_steps', [1, '累计非有限值步数']],
+  ['step_time', [2, '每步耗时（秒）']],
+  ['samples_per_s', [2, '样本数 / 秒']],
+  ['tokens_per_s', [2, 'Token 数 / 秒']],
+  ['vram_peak_alloc', [3, '已分配显存峰值（GiB）']],
+  ['vram_peak_reserved', [3, '预留显存峰值（GiB）']],
+  ['vram_step_after', [3, '步末已分配显存（GiB）']],
+])
 
 const gpuFields = [
   ['memory_used', '显存占用', 'MiB'],
@@ -117,9 +131,14 @@ function monitorMetrics(job) {
   const running = () => ongoing(state) || state === 'UNKNOWN'
   let state = job.state, available = []
   const cards = new Map()
-  const order = ['loss/current', 'loss/average', 'loss/epoch_average', 'lr/unet']
+  const moss = job.engine === 'moss'
+  const order = moss ? [...mossMetrics.keys()] : ['loss/current', 'loss/average', 'loss/epoch_average', 'lr/unet']
+  const metricGroup = name => moss ? (mossMetrics.get(name)?.[0] ?? 0)
+    : /loss/i.test(name) ? 0 : /^(lr|learning_rate)/i.test(name) ? 1 : 2
+  const label = name => moss && mossMetrics.has(name) ? mossMetrics.get(name)[1] + ' · ' + name : name
   const priority = name => order.includes(name) ? order.indexOf(name) : order.length
-  const groups = (gpu ? [] : ['Loss', 'Learning rate', '其他指标']).map((title) => {
+  const titles = moss ? ['训练指标', '数值稳定性', '训练速度', 'PyTorch 显存'] : ['Loss', 'Learning rate', '其他指标']
+  const groups = (gpu ? [] : titles).map((title) => {
     const group = document.createElement('section')
     group.hidden = true
     group.innerHTML = `<h2>${title}</h2><div class="metric-grid"></div>`
@@ -162,7 +181,7 @@ function monitorMetrics(job) {
         }
       }
       const selected = filter.value
-      filter.replaceChildren(new Option(`全部指标（${names.length}）`, ''), ...names.map(n => new Option(n, n)))
+      filter.replaceChildren(new Option(`全部指标（${names.length}）`, ''), ...names.map(n => new Option(label(n), n)))
       if (names.includes(selected)) filter.value = selected
       available = names
     }
@@ -172,7 +191,7 @@ function monitorMetrics(job) {
       if (metricAxis(name) === 'Step') latest = Math.max(latest ?? 0, points.at(-1)[0])
       if (!cards.has(name)) {
         const group = metricGroup(name)
-        const card = metricChart(name, group)
+        const card = metricChart(label(name), group)
         const next = names.slice(names.indexOf(name) + 1).find(n => metricGroup(n) === group && cards.has(n))
         $('.metric-grid', groups[group]).insertBefore(card, cards.get(next) || null)
         cards.set(name, card)
@@ -184,6 +203,10 @@ function monitorMetrics(job) {
     $('#metrics-step').textContent = latest === null ? '' : 'Step ' + latest
     if (entries.length) {
       info.textContent = ''
+    } else if (moss) {
+      info.textContent = running()
+        ? '正在等待 MOSS 第一步训练指标。缓存文本和潜变量期间可在性能监控查看 GPU 数据。'
+        : '未收到 MOSS 训练指标。请查看任务日志和 Output 中的 metrics.jsonl。'
     } else if (job.cfg?.advanced?.log_with === 'wandb') {
       info.textContent = '此任务只记录 W&B 日志。下次训练请启用 TensorBoard 日志以查看曲线。'
     } else if (running()) {
@@ -226,7 +249,7 @@ function metricChart(name, group, unit = '') {
   const axis = unit ? '采样时间' : metricAxis(name)
   const formatX = unit ? elapsed : String
   const card = document.createElement('figure')
-  card.className = ['metric-loss', 'metric-lr', 'metric-other'][group]
+  card.className = ['metric-loss', 'metric-lr'][group] || 'metric-other'
   card.innerHTML = `<figcaption>${esc(name)}</figcaption>
     <div class="metric-reading"><strong></strong><span></span></div>
     <div class="metric-plane">
