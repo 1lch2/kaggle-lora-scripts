@@ -105,21 +105,26 @@ class JobChecks(TestCase):
         with self.assertRaisesRegex(ValueError, "缺少标签"):
             jobs._check_sources(self.cfg | dict(train_data_dir=choice["path"], data_groups=choice["groups"]))
 
-    def test_tensorboard_metrics_live_and_completed(self):
+    def test_training_and_gpu_metrics_live_and_completed(self):
         data = ['LORA_TB {"step":2,"values":{"loss":0.3,"bad":NaN}}',
                 'LORA_TB {"step":1,"values":{"loss":1}}',
                 'LORA_TB {"step":2,"values":{"loss":0.2,"lr":0.001}}',
-                'LORA_TB {invalid}']
+                'LORA_TB {invalid}',
+                'LORA_GPU {"step":5,"values":{"0/power":65.2,"1/power":null}}',
+                'LORA_GPU {"step":0,"values":{"0/power":0,"1/power":18}}']
         events = [{"data": line} for line in data] + [{"data":"filler" * 28000}]
         self.api.kernels_logs_stream.return_value = iter(events)
-        series = {}
-        jobs._follow("me/job/1", jobs.deque(maxlen=1), series)
-        self.assertEqual(series, {"loss": {1:1,2:0.2}, "lr": {2:0.001}})
+        charts = {"LORA_TB ": {}, "LORA_GPU ": {}}
+        jobs._follow("me/job/1", jobs.deque(maxlen=1), charts)
+        self.assertEqual(charts["LORA_TB "], {"loss": {1:1,2:0.2}, "lr": {2:0.001}})
+        self.assertEqual(charts["LORA_GPU "], {"0/power": {0:0,5:65.2}, "1/power": {0:18}})
         self.api.kernels_logs.return_value = json.dumps(events)
         with patch.object(jobs, "_lookup", return_value=dict(engine="anima", state="COMPLETE",
                                                            ref="me/job", version=1)):
             self.assertEqual(jobs.metrics("me/job")["series"]["loss"], [(1,1),(2,0.2)])
             self.api.kernels_logs.assert_called_once_with("me/job/1")
+            self.assertEqual(jobs.metrics("me/job", "LORA_GPU ")["series"],
+                             {"0/power": [(0,0),(5,65.2)], "1/power": [(0,18)]})
 
     def test_generated_notebook_matches_preview(self):
         self.enterContext(patch.object(env_pack, "status", return_value={"ready": True}))
@@ -159,7 +164,8 @@ class JobChecks(TestCase):
                 exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
                 # Execute only config creation. No subprocess invocation or training.
                 prepare, launch = cells["train"].split("\nif RUN_TRAINING:", 1)
-                self.assertIn('run([PYTHON, ENTRIES[ENGINE], "--config_file", config_path])', launch)
+                self.assertIn('run([PYTHON, entry, "--config_file", config_path])', launch)
+                self.assertEqual("start_weight_stage(PATHS)" in cells["provision"], engine == "anima")
                 exec(prepare, scope)
                 scope["PRECISION"] = "fp16"
                 path = scope["prepare_run"](root)
@@ -227,8 +233,9 @@ class JobChecks(TestCase):
                 def fake_run(cmd):
                     calls.append(cmd)
                     (cmd[-1].parent / "out.safetensors").touch()
-                scope.update(run=fake_run, GPU="T4", PYTHON="python", PRECISION="fp16", ENV={})
-                with patch("tempfile.mkdtemp", return_value=str(root)):
+                scope.update(run=fake_run, GPU="T4", PYTHON="python", PRECISION="fp16", ENV={},
+                             REPO=root, weight_stage=None)
+                with patch("tempfile.tempdir", str(root)):
                     exec(cells["train"], scope)
                 self.assertEqual(len(calls), 1)
                 self.assertEqual("--multi_gpu" in calls[0], n == 2)
@@ -240,7 +247,8 @@ class JobChecks(TestCase):
                 train = tomllib.loads(path.read_text(encoding="utf8"))
                 data = tomllib.loads((path.parent / "dataset.toml").read_text(encoding="utf8"))
                 self.assertEqual(data["datasets"][0]["resolution"], [768, 1024])
-                self.assertEqual((root / "IMAGE_DIR/1.txt").read_text(), "blue, sky")
+                image_dir = Path(data["datasets"][0]["subsets"][0]["image_dir"])
+                self.assertEqual((image_dir / "1.txt").read_text(), "blue, sky")
                 self.assertEqual(train["network_module"], "networks.tlora_anima")
                 self.assertEqual(train["tlora_min_rank"], 3)
                 self.assertNotIn("save_every_n_epochs", train)
@@ -355,7 +363,7 @@ class JobChecks(TestCase):
         self.assertLessEqual(len(target.split("/")[1]), 50)
         nb = jobs.nbformat.read(jobs.JOBS / ref.split("/")[1] / "train.ipynb", 4)
         self.assertIn(repr(target), nb.cells[1].source)
-        self.assertIn("with checkpoint_monitor(", nb.cells[-1].source)
+        self.assertIn("stack.enter_context(checkpoint_monitor(", nb.cells[-1].source)
         client = MagicMock()
         self.api.build_kaggle_client.return_value.__enter__ = Mock(return_value=client)
         self.api.build_kaggle_client.return_value.__exit__ = Mock(return_value=False)
@@ -416,12 +424,13 @@ class JobChecks(TestCase):
         listing = client.kernels.kernels_api_client.list_kernel_session_output
         def page(req):
             self.assertEqual((req.user_name + "/" + req.kernel_slug, req.version_label), (ref, "v3"))
-            names = ["lora/a.toml", "../escape.log"] if not req.page_token else ["lora/b.safetensors"]
+            names = (["lora/a.toml", "../escape.log", "../steps-rank0.jsonl"] if not req.page_token
+                     else ["lora/b.safetensors", "lora/steps-rank1.jsonl"])
             return SimpleNamespace(files=[SimpleNamespace(file_name=n) for n in names],
                                    next_page_token="" if req.page_token else "more", log="")
         listing.side_effect = page
         self.assertEqual(jobs.outputs(ref), dict(state="RUNNING", has_log=False,
-                                                files=["lora/a.toml", "lora/b.safetensors"]))
+                                                files=["lora/a.toml", "lora/b.safetensors", "lora/steps-rank1.jsonl"]))
         self.assertEqual(listing.call_count, 2)
         self.api.kernels_output.assert_not_called()
 
