@@ -164,7 +164,8 @@ class JobChecks(TestCase):
                 exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
                 # Execute only config creation. No subprocess invocation or training.
                 prepare, launch = cells["train"].split("\nif RUN_TRAINING:", 1)
-                self.assertIn('run([PYTHON, ENTRIES[ENGINE], "--config_file", config_path])', launch)
+                self.assertIn('run([PYTHON, entry, "--config_file", config_path])', launch)
+                self.assertEqual("start_weight_stage(PATHS)" in cells["provision"], engine == "anima")
                 exec(prepare, scope)
                 scope["PRECISION"] = "fp16"
                 path = scope["prepare_run"](root)
@@ -232,7 +233,8 @@ class JobChecks(TestCase):
                 def fake_run(cmd):
                     calls.append(cmd)
                     (cmd[-1].parent / "out.safetensors").touch()
-                scope.update(run=fake_run, GPU="T4", PYTHON="python", PRECISION="fp16", ENV={})
+                scope.update(run=fake_run, GPU="T4", PYTHON="python", PRECISION="fp16", ENV={},
+                             REPO=root, weight_stage=None)
                 with patch("tempfile.mkdtemp", return_value=str(root)):
                     exec(cells["train"], scope)
                 self.assertEqual(len(calls), 1)
@@ -360,7 +362,7 @@ class JobChecks(TestCase):
         self.assertLessEqual(len(target.split("/")[1]), 50)
         nb = jobs.nbformat.read(jobs.JOBS / ref.split("/")[1] / "train.ipynb", 4)
         self.assertIn(repr(target), nb.cells[1].source)
-        self.assertIn("with checkpoint_monitor(", nb.cells[-1].source)
+        self.assertIn("stack.enter_context(checkpoint_monitor(", nb.cells[-1].source)
         client = MagicMock()
         self.api.build_kaggle_client.return_value.__enter__ = Mock(return_value=client)
         self.api.build_kaggle_client.return_value.__exit__ = Mock(return_value=False)

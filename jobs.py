@@ -254,6 +254,11 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
                                          for file in ("data_layout.py", "inspect_inputs.py"))
     prepare = "\n".join((cloud / file).read_text(encoding="utf8") for file in (
         "config_files.py", "prepare.py", "checkpoint_monitor.py", "checkpoint_publish.py", "gpu_monitor.py"))
+    if c["engine"] == "anima":
+        stage = (cloud / "weight_stage.py").read_text(encoding="utf8")
+        cells["provision"].source = (stage + "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n"
+                                     + cells["provision"].source)
+        prepare += "\n" + (cloud / "anima_runtime.py").read_text(encoding="utf8")
     cells["train"].source = prepare + "\n" + cells["train"].source
     nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
         (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
