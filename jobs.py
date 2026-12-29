@@ -259,6 +259,8 @@ def _generate(c, ref, *, count=None, timeout_seconds=None):
         cells["provision"].source = (stage + "\nweight_stage = start_weight_stage(PATHS) if RUN_TRAINING else None\n"
                                      + cells["provision"].source)
         prepare += "\n" + (cloud / "anima_runtime.py").read_text(encoding="utf8")
+        profile = (cloud / "profile_step.py").read_text(encoding="utf8")
+        prepare += f"\nSTEP_PROFILE = {profile!r}\n"
     cells["train"].source = prepare + "\n" + cells["train"].source
     nb.cells.insert(nb.cells.index(cells["train"]), nbformat.v4.new_code_cell(
         (cloud / "tensorboard_monitor.py").read_text(encoding="utf8"), id="tensorboard"))
@@ -486,7 +488,7 @@ def metrics(ref, marker="LORA_TB "):
     return {"state": job["state"], "series": {k: sorted(v.items()) for k, v in series.items()}}
 
 
-OUTPUT_PATTERN = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
+OUTPUT_PATTERN = r"\A(?:[\w-][\w.-]*/)*(?:events\.out\.tfevents\.[\w.-]+|steps-rank\d+\.jsonl|[\w-][\w.-]*\.(?:safetensors|pt|ckpt|toml|log|png|jpg|webp|txt|bin|pkl|json|wandb))\Z"
 
 
 def _output_job(ref):
