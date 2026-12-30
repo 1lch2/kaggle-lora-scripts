@@ -12,6 +12,8 @@ const states = {
   CONFLICT: '名称冲突',
 }
 const ongoing = (state) => ['QUEUED', 'RUNNING', 'NEW_SCRIPT', 'CANCEL_REQUESTED'].includes(state)
+const deletingJobs = new Set()
+const removedDuringRefresh = new Set()
 const tag = (state) =>
   `<span class="tag ${state === 'COMPLETE' ? 'ok' : ongoing(state) ? 'wait' : ['ERROR', 'CONFLICT'].includes(state) ? 'bad' : ''}">${esc(states[state] || state)}</span>`
 let historyItems = [],
@@ -105,6 +107,38 @@ function jobDuration(job) {
   const steps = job.cfg.advanced?.max_train_steps ?? schemas.moss.flatMap(g => g.fields).find(f => f.key === 'max_train_steps').defaultValue
   return esc(steps) + ' 步'
 }
+function confirmDeleteJob(job) {
+  const local = job.rejected
+  modal(
+    local ? '删除本地任务记录？' : '删除训练任务？',
+    `<div class="block"><div class="task-name"><strong>${esc(job.name)}</strong><p class="muted">${esc(job.ref)}</p></div>
+      ${local ? '<p>该任务提交被拒，只会移除本机的任务记录。</p>' :
+        `<p>将删除整个 Kaggle Notebook，包括所有版本和云端 Output，并移除本地任务记录。此操作无法撤销，请先下载需要的文件。</p>
+        <p class="muted">已下载的文件和独立的 Dataset（含中途权重）都会保留。</p>`}
+    </div>`,
+    cancel + btn('confirm-delete-job', '确认删除', 'trash'),
+  )
+  const confirm = $('#confirm-delete-job')
+  action('#confirm-delete-job', async () => {
+    deletingJobs.add(job.ref)
+    renderJobs()
+    try {
+      await api('jobs/delete', { ref: job.ref, confirm: true })
+      if (loadingHistory) removedDuringRefresh.add(job.ref)
+      historyItems = historyItems.filter(item => item.ref !== job.ref)
+      if (confirm.isConnected) dialog.close()
+      toast(local ? '已移除本地任务记录' : '已删除 Notebook 和任务记录')
+      renderRecent()
+      if (isMetricsPage()) syncMetricJobs()
+    } catch (err) {
+      if (confirm.isConnected) throw err
+      toast(err.message)
+    } finally {
+      deletingJobs.delete(job.ref)
+      if (page === 'jobs') renderJobs()
+    }
+  }, '正在删除…')
+}
 function renderJobs() {
   $('#header-tools').innerHTML = btn('refresh-jobs', '刷新任务', 'refresh')
   $('#refresh-jobs').disabled = loadingHistory
@@ -126,6 +160,7 @@ function renderJobs() {
         ${job.engine !== 'check' && ['RUNNING', 'CANCEL_REQUESTED', 'COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state) && !job.rejected ? btn('download' + i, '查看 Output', 'download') : ''}
         ${job.cfg ? btn('clone' + i, '复用配置', 'sliders') : ''}
         ${job.rejected ? '' : outLink(job.url, ongoing(job.state) ? '前往 Kaggle 管理' : '打开 Notebook')}
+        ${job.engine === 'check' ? '' : btn('delete-job-' + i, job.rejected ? '删除记录' : '删除任务', 'trash', 'danger')}
       </div>
     </article>`,
         )
@@ -138,6 +173,12 @@ function renderJobs() {
     if ($('#checkpoints' + i)) $('#checkpoints' + i).onclick = () =>
       job.engine === 'check' ? pickCheckpointRun(job) : viewCheckpoints(job)
     if ($('#download' + i)) $('#download' + i).onclick = () => viewOutputs(job)
+    const remove = $('#delete-job-' + i)
+    if (remove) {
+      remove.disabled = deletingJobs.has(job.ref) || (!job.rejected && !['COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state))
+      if (remove.disabled) remove.title = deletingJobs.has(job.ref) ? '正在删除…' : '请先确认任务已结束，再刷新任务记录。'
+      remove.onclick = () => confirmDeleteJob(job)
+    }
     if (job.cfg)
       $('#clone' + i).onclick = () => {
         applyConfig({num_gpus: 1, ...job.cfg}, job.count)
@@ -361,17 +402,18 @@ async function refreshJobs({ sync = false, force = false } = {}) {
           : j,
       ),
     )
-    // A submission may have completed after the server took its snapshot.
+    // Submissions and deletions may have completed after the server took its snapshot.
     const submitted = historyItems.filter(j => !previous.has(j))
     const refreshed = updates.map((result, i) =>
       result.status === 'fulfilled' ? result.value : { ...jobs[i], detail: result.reason.message },
     )
-    historyItems = submitted.concat(refreshed.filter(j => !submitted.some(item => item.ref === j.ref)))
+    historyItems = submitted.concat(refreshed.filter(j => !removedDuringRefresh.has(j.ref) && !submitted.some(item => item.ref === j.ref)))
     jobError = null
   } catch (e) {
     jobError = e.message
   } finally {
     loadingHistory = false
+    removedDuringRefresh.clear()
     renderRecent()
     if (page === 'jobs') renderJobs()
     if (isMetricsPage()) syncMetricJobs()

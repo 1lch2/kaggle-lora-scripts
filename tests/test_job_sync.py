@@ -92,8 +92,52 @@ class JobSyncChecks(TestCase):
         self.assertEqual(job_sync.sync()["jobs"], [])
         self.api.kernels_status.assert_called_once()
         self.api.kernels_list.return_value = [self.row]
+        self.api.kernels_status.side_effect = None
         self.assertEqual(job_sync.sync()["jobs"], [job])
         self.get.assert_not_called()
+
+    def test_delete_requires_confirmation_and_checks_latest_version(self):
+        import webui
+
+        client = webui.app.test_client()
+        def post(**data):
+            return client.post("/api/jobs/delete", base_url=webui.URL, headers={"Origin": webui.URL}, json=data)
+
+        job = dict(ref=REF, engine="anima", version=3, state="COMPLETE", created="")
+        jobs._save(job)
+        self.assertEqual(post(ref=REF).status_code, 400)
+        self.assertEqual(post(ref=REF, confirm=1).status_code, 400)
+        self.assertEqual(post(ref=REF.replace("me/", "other/"), confirm=True).status_code, 400)
+        self.assertEqual(post(ref=REF + "/3", confirm=True).status_code, 400)
+        self.api.kernels_status.assert_not_called()
+        self.api.kernels_status.return_value.status.name = "RUNNING"
+        self.assertEqual(post(ref=REF, confirm=True).status_code, 400)
+        self.api.kernels_status.assert_called_once_with(REF)
+        self.api.kernels_delete.assert_not_called()
+        self.assertEqual(jobs.list_jobs(), [job])
+
+        self.api.kernels_status.return_value.status.name = "COMPLETE"
+        self.assertEqual(post(ref=REF, confirm=True).get_json(), {"ok": True})
+        self.api.kernels_delete.assert_called_once_with(REF, no_confirm=True)
+        self.assertEqual(jobs.list_jobs(), [])
+        self.api.kernels_status.side_effect = HTTPError(response=SimpleNamespace(status_code=404))
+        self.assertEqual(job_sync.sync()["jobs"], [])  # The list still contains the deleted ref.
+        self.assertEqual(post(ref=REF, confirm=True).status_code, 400)
+        self.api.kernels_delete.assert_called_once()
+
+    def test_delete_failure_preserves_record_and_rejected_job_is_local_only(self):
+        job = dict(ref=REF, engine="anima", version=1, state="ERROR", created="")
+        jobs._save(job)
+        self.api.kernels_status.return_value.status.name = "ERROR"
+        self.api.kernels_delete.side_effect = HTTPError()
+        with self.assertRaises(HTTPError):
+            job_sync.delete(REF)
+        self.assertEqual(jobs.list_jobs(), [job])
+        jobs._save(job | dict(rejected=True))
+        job_sync.delete(REF)
+        self.assertEqual(jobs.list_jobs(), [])
+        self.api.kernels_status.assert_called_once_with(REF)
+        self.api.kernels_delete.assert_called_once_with(REF, no_confirm=True)
 
     def test_only_reconcile_after_complete_list_and_confirmed_absence(self):
         job = dict(ref=REF, engine="anima", version=1, state="COMPLETE", created="")

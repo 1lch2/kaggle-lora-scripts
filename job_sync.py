@@ -78,6 +78,22 @@ def _unavailable(ref):
     return False
 
 
+def delete(ref):
+    from kaggle import api
+
+    with _syncing:
+        job = jobs._lookup(ref)
+        if job["engine"] == "check" or not _slug.fullmatch(ref.split("/", 1)[1]):
+            raise ValueError("只能删除当前账号的工作台训练任务")
+        if not job.get("rejected"):
+            # Deletion covers all versions. A pinned run may be finished while a newer one is active.
+            if job["state"] not in jobs.FINAL or api.kernels_status(ref).status.name not in jobs.FINAL:
+                raise ValueError("请在 Kaggle 确认任务已结束，再刷新任务后删除")
+            api.kernels_delete(ref, no_confirm=True)
+        if not jobs._archive_job(ref):
+            raise RuntimeError("本地记录未能归档，请刷新任务核对删除结果")
+
+
 def sync():
     from kaggle import api
 
@@ -107,8 +123,10 @@ def sync():
                 if not match:
                     continue
                 try:
-                    if jobs._archive_job(row.ref, restore=True):
-                        continue
+                    if (jobs.JOBS / slug / "job.archived.json").is_file():
+                        # Kaggle may still list a recently deleted Notebook.
+                        if _unavailable(row.ref) or jobs._archive_job(row.ref, restore=True):
+                            continue
                     job = _restore(row.ref, *match.groups())
                     # Also protect a matching slug cached by another account or a concurrent submit.
                     if not (jobs.JOBS / slug / "job.json").exists():

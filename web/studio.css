@@ -139,7 +139,7 @@ aside {
 }
 nav {
   display: grid;
-  gap: 5px;
+  gap: 4px;
 }
 nav .group {
   margin: 24px 14px 6px;
@@ -149,7 +149,7 @@ nav .group {
 }
 nav a[data-icon] {
   gap: 13px;
-  padding: 12px 15px;
+  padding: 11px 15px;
   line-height: 20px;
   border-radius: 8px;
   font-weight: 500;
@@ -836,6 +836,23 @@ dd {
 .danger {
   color: #b32b42;
 }
+#jobs .actions .danger {
+  margin-left: auto;
+}
+#jobs .danger:disabled,
+#datasets .danger:disabled {
+  color: var(--muted);
+}
+#confirm-delete-job,
+#confirm-delete-dataset {
+  background: #b32b42;
+  border-color: #b32b42;
+  color: white;
+}
+#confirm-delete-job:hover,
+#confirm-delete-dataset:hover {
+  background: #982035;
+}
 dialog {
   width: min(540px, 94vw);
   max-height: 88dvh;
@@ -1029,6 +1046,19 @@ dialog h1 {
 .task-name {
   overflow-wrap: anywhere;
 }
+.dataset-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+}
+.dataset-card .task-name {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+.dataset-card p {
+  margin-top: 7px;
+}
 .log {
   background: #191e2e;
   color: #e5e7fc;
@@ -1122,6 +1152,10 @@ details > summary {
   .brand img {
     width: 28px;
   }
+  nav a[data-icon] {
+    padding-inline: 10px;
+    gap: 9px;
+  }
   .workspace {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1144,6 +1178,20 @@ details > summary {
   }
   .scene {
     min-height: 132px;
+  }
+}
+@media (min-width: 741px) and (max-height: 850px) {
+  .brand {
+    padding-block: 20px 10px;
+  }
+  nav .group {
+    margin-block: 14px 4px;
+  }
+  nav a[data-icon] {
+    padding-block: 10px;
+  }
+  .side-end {
+    padding-top: 16px;
   }
 }
 @media (max-width: 740px) {

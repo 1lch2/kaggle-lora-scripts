@@ -225,6 +225,111 @@ function pickFiles(key, ref, files, choices, manual = false) {
         (el, i) => (el.hidden = !items[i].path.toLowerCase().includes(e.target.value.toLowerCase())),
       )
 }
+const deletingDatasets = new Set()
+const riskyDataset = item => item.high_risk || item.in_use
+const datasetLink = item => outLink('https://www.kaggle.com/datasets/' + item.ref)
+
+function datasetsPage() {
+  const host = $('#datasets')
+  $('#header-tools').innerHTML = btn('refresh-datasets', '刷新 Dataset', 'refresh')
+  const reload = $('#refresh-datasets')
+  action('#refresh-datasets', async () => {
+    host.innerHTML = '<article class="muted" role="status">正在读取 Dataset…</article>'
+    let items
+    try {
+      items = await api('datasets')
+    } catch (err) {
+      if (reload.isConnected) host.innerHTML = `<p class="notice" role="alert">${esc(err.message)}</p>`
+      return
+    }
+    if (!reload.isConnected) return
+    function draw() {
+      host.innerHTML = `<div class="stack">${items.map((item, i) => `
+        <article class="dataset-card">
+          <div class="task-name">
+            <div class="actions"><h2>${esc(item.title)}</h2>
+              <span class="tag wait">${esc(item.kind)}</span>
+              ${riskyDataset(item) ? '<span class="tag bad">高风险</span>' : ''}
+              ${item.in_use ? '<span class="tag">未结束任务引用中</span>' : ''}
+            </div>
+            <p class="muted">${esc(item.ref)} · ${item.private ? '私有' : '公开'} · ${item.bytes == null ? '大小未知' : bytes(item.bytes)}</p>
+            ${item.error ? `<p class="notice">暂不可删除。${esc(item.error)}</p>` : ''}
+          </div>
+          <div class="actions">${btn('dataset-files-' + i, '查看文件', 'file')}${datasetLink(item)}
+            ${btn('delete-dataset-' + i, '删除 Dataset', 'trash', 'danger')}
+          </div>
+        </article>`).join('') || '<article class="empty">当前账号暂无 Dataset</article>'}</div>`
+      items.forEach((item, i) => {
+        $('#dataset-files-' + i).onclick = () => viewDatasetFiles(item)
+        const remove = $('#delete-dataset-' + i)
+        remove.disabled = !!item.error || deletingDatasets.has(item.ref)
+        remove.onclick = () => confirmDeleteDataset(item, remove, () => {
+          items = items.filter(row => row.ref !== item.ref)
+          if (remove.isConnected) draw()
+          else if (page === 'datasets') datasetsPage()
+        })
+      })
+    }
+    draw()
+  }, '正在刷新…')
+  reload.click()
+}
+
+async function viewDatasetFiles(item) {
+  modal('Dataset 文件清单', `<div class="block"><p class="task-name">${esc(item.ref)}</p>
+    <pre id="dataset-files" class="log" tabindex="0">正在读取文件…</pre></div>`, datasetLink(item), true)
+  const box = $('#dataset-files')
+  try {
+    const files = await api('files?ref=' + encodeURIComponent(item.ref))
+    box.textContent = files.map(f => f.path + '  ' + bytes(f.bytes)).join('\n') || '暂无文件'
+  } catch (err) {
+    box.textContent = err.message
+  }
+}
+
+function confirmDeleteDataset(item, remove, onDeleted) {
+  const risk = riskyDataset(item)
+  modal(
+    risk ? '删除高风险 Dataset？' : '删除 Dataset？',
+    `<div class="block">
+      <dl>${pairs({ 标题: item.title, 类型: item.kind, 'Dataset 标识': item.ref })}</dl>
+      <p>将永久删除该 Dataset 的所有版本和文件，无法撤销。引用它的 Notebook 可能无法再次运行。本地文件和训练草稿会保留。</p>
+      ${item.in_use ? '<p class="notice">未结束的任务正在引用此 Dataset，删除可能导致任务失败。</p>' : ''}
+      ${risk ? '<label>请输入完整 Dataset 标识以确认删除<input id="typed-dataset-ref" placeholder="owner/slug" autocomplete="off" spellcheck="false"></label>' : ''}
+    </div>`,
+    cancel + btn('confirm-delete-dataset', '确认删除', 'trash'),
+  )
+  const confirm = $('#confirm-delete-dataset'), input = $('#typed-dataset-ref')
+  if (input) {
+    confirm.disabled = true
+    input.oninput = () => { confirm.disabled = input.value !== item.ref }
+  }
+  action('#confirm-delete-dataset', async () => {
+    deletingDatasets.add(item.ref)
+    remove.disabled = true
+    if (input) input.disabled = true
+    try {
+      await api('datasets/delete', { ref: item.ref, confirm: true, typed_ref: input?.value || '' })
+    } catch (err) {
+      if (!remove.isConnected && page === 'datasets') datasetsPage()
+      if (confirm.isConnected) throw err
+      return toast(err.message)
+    } finally {
+      deletingDatasets.delete(item.ref)
+      remove.disabled = false
+      if (input) input.disabled = false
+    }
+    if (confirm.isConnected) dialog.close()
+    sourceList = null
+    if (runtime.pack?.dataset === item.ref) refreshEnvironment()
+    onDeleted()
+    const saved = remembered()
+    delete saved[item.ref]
+    localStorage.setItem(draftKey + '.sources', JSON.stringify(saved))
+    toast('已删除 ' + item.ref)
+  }, '正在删除…')
+}
+
 function libraryPage(kind) {
   const data = kind === 'data'
   $('#header-tools').innerHTML = btn('return-train', '返回训练配置', 'sliders')

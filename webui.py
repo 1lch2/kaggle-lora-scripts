@@ -17,6 +17,7 @@ from waitress import create_server
 from werkzeug.exceptions import HTTPException
 
 import assets
+import dataset_manager
 import env_pack
 import jobs
 import job_sync
@@ -140,6 +141,24 @@ def build():
 @app.get("/api/sources")
 def sources():
     return jsonify(assets.list_sources())
+
+
+@app.get("/api/datasets")
+def datasets():
+    return jsonify(dataset_manager.list_datasets())
+
+
+@app.post("/api/datasets/delete")
+def delete_dataset():
+    if request.json.get("confirm") is not True:
+        raise ValueError("请确认删除 Dataset")
+    if not transfers.acquire(blocking=False):
+        raise RuntimeError("已有文件正在传输或任务正在删除，请等待完成")
+    try:
+        dataset_manager.delete(request.json["ref"], request.json.get("typed_ref"))
+        return {"ok": True}
+    finally:
+        transfers.release()
 
 
 @app.get("/api/files")
@@ -266,6 +285,19 @@ def history():
     if request.args.get("sync") == "1":
         return jsonify(job_sync.sync())
     return jsonify(jobs.list_jobs())
+
+
+@app.post("/api/jobs/delete")
+def delete_job():
+    if request.json.get("confirm") is not True:
+        raise ValueError("请确认删除任务")
+    if not transfers.acquire(blocking=False):
+        raise RuntimeError("已有文件正在传输或任务正在删除，请等待完成")
+    try:
+        job_sync.delete(request.json["ref"])
+        return {"ok": True}
+    finally:
+        transfers.release()
 
 
 @app.get("/api/status")

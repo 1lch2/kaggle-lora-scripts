@@ -11,6 +11,7 @@ const paths = {
   images:
     'M7 3h12q2 0 2 2v12q0 2-2 2H7q-2 0-2-2V5q0-2 2-2zM2 8v11q0 3 3 3h11M5 15l4-4 4 4 3-3 5 5M14 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0',
   cube: 'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4-17.7 9 5',
+  database: 'M3 5.5a9 3.5 0 1 0 18 0 9 3.5 0 1 0-18 0M3 5.5v13a9 3.5 0 0 0 18 0v-13M3 12a9 3.5 0 0 0 18 0',
   activity: 'M3 12a9 9 0 1 1 2.7 6.4M3 5v7h6m3-5v6l4 2',
   chart: 'M3 3v18h18M6 15l5-6 4 3 6-8',
   layers: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
@@ -80,7 +81,7 @@ let defaultCfg,
   cfg,
   imageCount = 0,
   toastTimer
-const titles = { train: '训练配置', data: '训练集', model: '模型库', jobs: '任务记录', tensorboard: 'TensorBoard', performance: '性能监控', env: '运行环境' }
+const titles = { train: '训练配置', data: '训练集', model: '模型库', datasets: 'Dataset 管理', jobs: '任务记录', tensorboard: 'TensorBoard', performance: '性能监控', env: '运行环境' }
 const isMetricsPage = () => page === 'tensorboard' || page === 'performance'
 const slots = { data: '训练集', model: '底模', vae: 'VAE', qwen3: 'Qwen3 文本编码器' }
 const slotPaths = { data: 'train_data_dir', model: 'pretrained_model_name_or_path', vae: 'vae', qwen3: 'qwen3' }
@@ -639,6 +640,7 @@ function route() {
       train: !cfg.model_ref && !cfg.data_ref ? '首次使用请先在「运行环境」核对账号和配额，再选择模型和训练集。' : '',
       data: '整包上传 ZIP，或从文件夹勾选图文对，创建 Kaggle 私有 Dataset。',
       model: '管理底模、VAE 和文本编码器权重。',
+      datasets: '管理当前账号拥有的 Kaggle Dataset。删除高风险资源前需输入完整标识。',
       jobs: '查看训练状态、运行日志和输出文件。',
       env: '检查 Kaggle 账号、GPU 配额与私有环境包。',
     }[page] || ''
@@ -650,6 +652,7 @@ function route() {
     action('#presets', presets)
     action('#toml', showToml)
   } else if (page === 'jobs') renderJobs()
+  else if (page === 'datasets') datasetsPage()
   else if (isMetricsPage()) renderMetrics()
   else if (page === 'env') renderEnv()
   else libraryPage(page)
