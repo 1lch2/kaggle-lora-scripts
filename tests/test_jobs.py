@@ -93,6 +93,7 @@ class JobChecks(TestCase):
             scope = dict()
             exec(cells["parameters"].replace('"/kaggle/input"', repr(str(self.base))), scope)
             exec(cells["inspect"], scope)
+            self.addCleanup(scope["cleanup_training_zip"])
             scope["check_inputs"]()
             exec(cells["train"].split("\nif RUN_TRAINING:",1)[0], scope)
             scope["prepare_run"](self.base)

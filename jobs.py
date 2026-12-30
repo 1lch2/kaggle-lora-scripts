@@ -385,7 +385,36 @@ def status(ref):
     return job
 
 
-def submit(cfg):
+def _push_with_zip_password(api, nb, meta, timeout, password):
+    """Mirror kernels_push for a private training run, without its file round trip."""
+    from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
+
+    # Keep credentials out of saved Notebook files, STUDIO_CONFIG and tracebacks
+    # from the input inspection cell. The remote Notebook source contains them.
+    remote = dict(nb, cells=list(nb.cells))
+    inspect = next(i for i, cell in enumerate(nb.cells) if cell.id == "inspect")
+    remote["cells"].insert(inspect, nbformat.v4.new_code_cell(
+        f"def get_zip_password():\n    return {ascii(password)}", id="zip-password"))
+    request = ApiSaveKernelRequest()
+    request.slug = meta["id"]
+    request.new_title = meta["title"]
+    request.text = json.dumps(remote)
+    request.language = meta["language"]
+    request.kernel_type = meta["kernel_type"]
+    request.is_private = True
+    request.enable_gpu = True
+    request.enable_tpu = False
+    request.enable_internet = meta["enable_internet"]
+    request.dataset_data_sources = meta["dataset_sources"]
+    request.kernel_data_sources = meta["kernel_sources"]
+    request.model_data_sources = meta["model_sources"]
+    request.session_timeout_seconds = timeout
+    request.machine_shape = "NvidiaTeslaT4"
+    with api.build_kaggle_client() as client:
+        return client.kernels.kernels_api_client.save_kernel(request)
+
+
+def submit(cfg, *, zip_password=""):
     from kaggle import api
     plan = preview(cfg)
     if plan["missing"]:
@@ -422,7 +451,10 @@ def submit(cfg):
         # Record before the network call, so a dropped response cannot silently start a duplicate job.
         _save(job)
         try:
-            result = api.kernels_push(str(folder), timeout=str(timeout), acc="NvidiaTeslaT4")
+            if zip_password and c["data_zip"]:
+                result = _push_with_zip_password(api, nb, meta, timeout, zip_password)
+            else:
+                result = api.kernels_push(str(folder), timeout=str(timeout), acc="NvidiaTeslaT4")
         except Exception as exc:
             if (isinstance(exc, HTTPError) and exc.response is not None
                     and exc.response.status_code in (400, 401, 403, 404, 422, 429)):
@@ -433,9 +465,10 @@ def submit(cfg):
         if not result:
             raise RuntimeError(f"Kaggle 响应为空，请先核对 {ref} 的任务状态")
         if result.error:
-            job.update(state="ERROR", rejected=True, detail=result.error)
+            detail = "Kaggle 拒绝提交含 ZIP 密码的任务，请核对资源和配置" if zip_password else result.error
+            job.update(state="ERROR", rejected=True, detail=detail)
             _save(job)
-            raise ValueError(result.error)
+            raise ValueError(detail)
         job.update(state="QUEUED", detail="", version=result.version_number or 1)
         if result.invalid_dataset_sources or result.invalid_kernel_sources:
             job.update(detail="Kaggle 报告挂载源无效，请立即查看 Notebook 日志")

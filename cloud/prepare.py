@@ -19,7 +19,9 @@ def prepare_run(folder):
     paths = dict(PATHS)
     if PLAN["stage"]:
         import tempfile
-        root = Path(tempfile.mkdtemp(prefix="lora-images-"))
+        # Keep extra writable copies of ZIP inputs under the same cleanup scope.
+        parent = PATHS["IMAGE_DIR"] if PLAN.get("archive") else None
+        root = Path(tempfile.mkdtemp(prefix="lora-images-", dir=parent))
         for key in ("IMAGE_DIR", "reg_data_dir"):
             if key not in paths:
                 continue

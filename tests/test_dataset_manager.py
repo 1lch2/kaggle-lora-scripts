@@ -14,6 +14,7 @@ class DatasetManagerChecks(TestCase):
         import webui
 
         self.manager = manager
+        self.enterContext(patch.object(webui.zip_passwords, "save"))
         self.client = webui.app.test_client()
         self.url = webui.URL
         self.jobs = self.enterContext(patch.object(manager.jobs, "list_jobs", return_value=[]))

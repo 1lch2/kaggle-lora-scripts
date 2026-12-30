@@ -314,7 +314,11 @@ function renderSlots() {
   $('#repeat-label').textContent = grouped ? '重复次数 · 按目录' : cfg.data_zip ? '重复次数 · 无前缀时' : '重复次数 · Repeats'
   const info = $('#data-layout')
   info.hidden = !grouped && !cfg.data_zip
-  if (cfg.data_zip) info.textContent = '云端会解压 ZIP，读取各图片目录的重复次数和标签。实际张数和步数在训练日志中显示。'
+  if (cfg.data_zip) {
+    info.innerHTML = `<div class="row">云端解压 ZIP，按目录读取重复次数和标签。
+      ${btn('edit-zip-password', '正在检查密码…', 'lock', 'bare link')}</div>`
+    showZipPassword(info, cfg.data_ref, cfg.train_data_dir)
+  }
   else if (grouped) {
     info.innerHTML = `<div class="row"><strong>${cfg.data_groups.length} 个训练目录 · 每轮 ${weightedSamples()} 个样本</strong>
       <button type="button" class="bare link" id="choose-folder">改选单个目录</button></div>
@@ -533,11 +537,12 @@ form.onsubmit = async (e) => {
       confirmAction(
         '确认启动 T4 × ' + c.num_gpus + ' 训练',
         `<div class="block"><p class="notice">将在 ${esc(q.username)} 下创建新的私密 Notebook，开始后消耗本周 GPU 配额。关闭本地页面不会停止云端任务。</p>
+      ${c.data_zip ? `<p class="notice">${plan.zip_password_saved ? '本次将自动使用已保存的 ZIP 解压密码。' + zipWarning : '本次不带解压密码。若 ZIP 已加密，请先返回训练配置设置密码。'}</p>` : ''}
       ${c.checkpoint_sync ? `<p>本次任务将在 ${esc(q.username)} 账号下新建一个私有 Kaggle Dataset。每次保存时仅上传 LoRA 权重和 SHA-256 校验文件，各版本会保留并占用存储空间。</p>` : ''}
       <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? pack.dataset : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
         '确认提交训练',
         async () => {
-          const saved = await api('submit', { cfg: c, confirm: 'T4' })
+          const saved = await api('submit', { cfg: c, confirm: 'T4', use_zip_password: plan.zip_password_saved })
           historyItems = [saved, ...historyItems.filter(job => job.ref !== saved.ref)]
           renderRecent()
           dialog.close()

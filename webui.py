@@ -24,6 +24,7 @@ import job_sync
 import moss_pack
 import presets
 import training
+import zip_passwords
 from cloud.data_layout import training_choices
 
 ROOT = Path(__file__).resolve().parent
@@ -156,6 +157,10 @@ def delete_dataset():
         raise RuntimeError("已有文件正在传输或任务正在删除，请等待完成")
     try:
         dataset_manager.delete(request.json["ref"], request.json.get("typed_ref"))
+        try:
+            zip_passwords.save(jobs._user(), request.json["ref"], None, "")
+        except RuntimeError:
+            return {"ok": True, "warning": "Dataset 已删除，但未能清除本机凭据库中的 ZIP 密码"}
         return {"ok": True}
     finally:
         transfers.release()
@@ -222,9 +227,27 @@ def upload():
     if not transfers.acquire(blocking=False):
         raise RuntimeError("已有文件正在传输，请等待完成")
     try:
-        return assets.upload(data["token"], data["slug"], data["title"], data["paths"])
+        return assets.upload(data["token"], data["slug"], data["title"], data["paths"],
+                             zip_password=data.get("zip_password", ""))
     finally:
         transfers.release()
+
+
+@app.post("/api/zip-password")
+def zip_password():
+    data = request.json
+    account, ref, path = jobs._user(), data["ref"], data["path"]
+    if not isinstance(path, str) or not path.lower().endswith(".zip"):
+        raise ValueError("请选择训练集 ZIP")
+    if "password" in data:
+        zip_passwords.save(account, ref, path, data["password"])
+    return {"saved": bool(zip_passwords.lookup(account, ref, path))}
+
+
+def _archive_password(cfg):
+    if cfg.get("data_zip") and cfg.get("data_ref"):
+        return zip_passwords.lookup(jobs._user(), cfg["data_ref"], cfg["train_data_dir"])
+    return ""
 
 
 def preset_path(name):
@@ -270,14 +293,20 @@ def preset_action():
 
 @app.post("/api/preview")
 def preview():
-    return jobs.preview(request.json["cfg"])
+    plan = jobs.preview(request.json["cfg"])
+    plan["zip_password_saved"] = bool(_archive_password(plan["cfg"]))
+    return plan
 
 
 @app.post("/api/submit")
 def submit():
     if request.json.get("confirm") != "T4":
         raise ValueError("请确认使用 T4 额度")
-    return jobs.submit(request.json["cfg"])
+    cfg = jobs.normalize(request.json["cfg"])
+    password = _archive_password(cfg)
+    if bool(password) != (request.json.get("use_zip_password") is True):
+        raise ValueError("ZIP 密码设置已变化，请重新确认训练")
+    return jobs.submit(cfg, zip_password=password)
 
 
 @app.get("/api/jobs")

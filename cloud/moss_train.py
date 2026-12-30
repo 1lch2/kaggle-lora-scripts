@@ -83,6 +83,8 @@ if RUN_TRAINING:
         with gpu_monitor(NUM_GPUS, ENV):
             train_moss()
     finally:
+        if globals().get("cleanup_training_zip"):
+            cleanup_training_zip()
         if globals().get("weight_stage"):
             weight_stage.close()
             weight_stage = None

@@ -47,6 +47,39 @@ function cleanRef(value) {
 function referenceInput() {
   return `<div class="path-row"><label>引用 Kaggle Dataset<input id="reference" placeholder="owner/slug 或 Dataset 链接" spellcheck="false"></label>${btn('read-ref', '读取文件', 'folder')}</div>`
 }
+const zipWarning = '仅使用专用密码。提交训练后，能查看云端私有 Notebook 源码的人也能看到密码。'
+function zipPasswordField() {
+  return `<label>ZIP 解压密码（可选）<input data-zip-password type="password" autocomplete="new-password" spellcheck="false" placeholder="传统 ZIP 加密（ZipCrypto）"></label>
+    <p class="muted">密码保存在本机系统凭据库，按账号、Dataset 和文件路径匹配。${zipWarning}</p>`
+}
+async function showZipPassword(info, ref, path) {
+  const target = { ref, path }
+  const button = $('#edit-zip-password', info)
+  try {
+    const { saved } = await api('zip-password', target)
+    button.textContent = saved ? '解压密码已保存 · 修改' : '设置解压密码'
+    button.onclick = () => {
+      modal('ZIP 解压密码', `<div class="block"><p class="task-name">${esc(ref + '/' + path)}</p>
+        ${zipPasswordField()}<p class="notice">云端已有的 ZIP 无法在本机校验密码。${saved ? '留空保存将清除本机密码，已提交的 Notebook 不受影响。' : ''}</p></div>`,
+        cancel + btn('save-zip-password', '保存', 'check', 'primary'))
+      const input = $('[data-zip-password]', body)
+      dialog.addEventListener('close', () => { input.value = '' }, { once: true })
+      action('#save-zip-password', async () => {
+        if (!saved && !input.value) throw Error('请输入解压密码')
+        const result = await api('zip-password', { ...target, password: input.value })
+        input.value = ''
+        if (!input.isConnected) return
+        dialog.close()
+        renderSlots()
+        toast(result.saved ? '已保存 ZIP 解压密码' : '已清除本机 ZIP 解压密码')
+      })
+    }
+  } catch (e) {
+    button.textContent = '密码状态不可用 · 重试'
+    button.title = e.message
+    button.onclick = () => showZipPassword(info, ref, path)
+  }
+}
 async function trainingInputs(ref) {
   const ext = parameterValues.caption_extension || '.txt'
   return api('training-inputs?ref=' + encodeURIComponent(ref) + '&ext=' + encodeURIComponent(ext) +
@@ -301,8 +334,9 @@ function confirmDeleteDataset(item, remove, onDeleted) {
     deletingDatasets.add(item.ref)
     remove.disabled = true
     if (input) input.disabled = true
+    let result
     try {
-      await api('datasets/delete', { ref: item.ref, confirm: true, typed_ref: input?.value || '' })
+      result = await api('datasets/delete', { ref: item.ref, confirm: true, typed_ref: input?.value || '' })
     } catch (err) {
       if (!remove.isConnected && page === 'datasets') datasetsPage()
       if (confirm.isConnected) throw err
@@ -318,7 +352,7 @@ function confirmDeleteDataset(item, remove, onDeleted) {
     const saved = remembered()
     delete saved[item.ref]
     localStorage.setItem(draftKey + '.sources', JSON.stringify(saved))
-    toast('已删除 ' + item.ref)
+    toast(result.warning || '已删除 ' + item.ref)
   }, '正在删除…')
 }
 
@@ -399,6 +433,7 @@ function renderScan(kind) {
     }
     ${scan.count ? `<div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
     <label>标识 · slug<input id="dataset-slug" maxlength="50" value="${suggested}"></label></div>
+    ${scan.archive ? zipPasswordField() + '<p class="muted">仅用于已加密的 ZIP。填写后会在本机试读一个加密文件，原包上传，不会重新加密。</p>' : ''}
     <div class="row line"><span class="muted">只新建私有 Dataset。${scan.archive ? '包内所有文件都会上传，包括非训练文件。' : '保留本地原件，上传时合并至根目录。'}</span>${btn('upload', scan.archive ? '上传 ZIP' : '上传选中项', 'upload', 'primary')}</div>`
         : ''
     }
@@ -411,9 +446,11 @@ function renderScan(kind) {
     if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug) || slug.length < 6 || title.length < 6)
       return toast('标题和标识至少 6 个字符，标识使用小写字母、数字和单词间短横线')
     const files = selected()
+    const password = $('[data-zip-password]', $('#scanned'))
     confirmAction(
       '上传到 Kaggle',
       `<div class="block"><dl>${pairs({ '新建私有 Dataset': account + '/' + slug, 标题: title, 上传内容: scan.archive ? files[0].name : files.length + (data ? ' 对图片和标签' : ' 个权重文件'), 大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
+      ${password?.value ? `<p>解压密码将保存在本机，不随 Dataset 上传。${zipWarning}</p>` : ''}
       <p class="notice">${scan.archive ? '原始 ZIP 将完整发送到 Kaggle，包内文件不会经过筛选。' : '选中的文件会发送到 Kaggle。'}请确认你有权上传这些内容，传输完成前请保持本地服务运行。</p></div>`,
       '确认私密上传',
       async () => {
@@ -422,13 +459,15 @@ function renderScan(kind) {
           slug,
           title,
           paths: files.map((f) => f.path),
+          zip_password: password?.value || undefined,
           confirm: 'private',
         })
+        if (password) password.value = ''
         remember(result.ref, kind)
         delete scans[kind]
         dialog.close()
         if (page === kind) libraryPage(kind)
-        toast('已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')
+        toast(result.warning || '已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')
       },
     )
   }

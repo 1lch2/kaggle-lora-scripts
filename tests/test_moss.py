@@ -43,6 +43,7 @@ class MossNotebookChecks(TestCase):
         exec(cells["parameters"].replace('"/kaggle/input"', repr(str(root))), scope)
         with patch("tempfile.tempdir", str(root)):
             exec(cells["inspect"].replace('"/kaggle/working"', repr(str(root))), scope)
+        self.addCleanup(scope["cleanup_training_zip"])
         # Hard links do not need Windows' optional symbolic-link privilege.
         with patch.object(Path, "symlink_to", Path.hardlink_to):
             exec(cells["preflight"], scope)

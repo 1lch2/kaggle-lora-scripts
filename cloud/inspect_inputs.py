@@ -11,8 +11,19 @@ def images_in(folder):
             and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}]
 
 
+def cleanup_training_zip():
+    temp = globals().pop("_training_zip_temp", None)
+    if temp:
+        if PATHS["IMAGE_DIR"] == temp.name:
+            PATHS["IMAGE_DIR"] = IMAGE_DIR
+        temp.cleanup()
+
+
 def unpack_training_zip(path):
     import tempfile
+    import zlib
+    global _training_zip_temp
+
     with zipfile.ZipFile(path) as archive:
         files = zip_entries(archive)
         ext = PLAN["subset"]["caption_extension"]
@@ -29,14 +40,27 @@ def unpack_training_zip(path):
             selected.add(name)
             label = str(photo.with_suffix(".json"))
             selected.add(label if PLAN["json_labels"] and label in files else str(photo.with_suffix(ext)))
-        root = Path(tempfile.mkdtemp(prefix="lora-zip-"))
+        if any(files[name].flag_bits & 1 for name in selected):
+            password = get_zip_password() if globals().get("get_zip_password") else None
+            if not password:
+                raise ValueError("训练集 ZIP 已加密，请设置对应的解压密码后重新提交")
+            archive.setpassword(password.encode("utf-8"))
+        _training_zip_temp = tempfile.TemporaryDirectory(prefix="lora-zip-")
+        root = Path(_training_zip_temp.name)
         if sum(files[p].file_size for p in selected) > shutil.disk_usage(root).free:
             raise ValueError("临时磁盘空间不足，无法解压训练集")
         for name in sorted(selected):
             dest = root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(files[name]) as src, dest.open("xb") as out:
-                shutil.copyfileobj(src, out)
+            try:
+                with archive.open(files[name]) as src, dest.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+            except NotImplementedError:
+                raise ValueError("ZIP 压缩方式不受支持，请使用标准 Deflate 压缩") from None
+            except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError):
+                if files[name].flag_bits & 1:
+                    raise ValueError("训练集 ZIP 解压密码错误或文件损坏") from None
+                raise
         return root, groups
 
 
@@ -68,4 +92,8 @@ def check_inputs():
           f"每轮约 {-(-total // batch)} 步（实际受分桶影响）")
 
 
-check_inputs()
+try:
+    check_inputs()
+except BaseException:
+    cleanup_training_zip()
+    raise
