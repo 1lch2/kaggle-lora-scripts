@@ -316,9 +316,26 @@ def _save(job):
     folder = JOBS / slug
     folder.mkdir(exist_ok=True, parents=True)
     with _saving:
+        # A status request started before reconciliation must not recreate a removed run.
+        if (folder / "job.archived.json").exists():
+            return
         draft = folder / "job.tmp"
         draft.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
         draft.replace(folder / "job.json")
+
+
+def _archive_job(ref, *, restore=False):
+    folder = JOBS / ref.split("/")[1]
+    source, target = folder / "job.json", folder / "job.archived.json"
+    if restore:
+        source, target = target, source
+    with _saving:
+        if not source.is_file() or target.exists():
+            return False
+        if json.loads(source.read_text(encoding="utf-8"))["ref"] != ref:
+            return False
+        source.rename(target)
+        return True
 
 
 def list_jobs():
@@ -328,7 +345,10 @@ def list_jobs():
     original = json.loads(metadata.read_text(encoding="utf-8"))["id"] if metadata.is_file() else ""
     records = []
     for path in JOBS.glob("*/job.json"):
-        job = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:  # Concurrent sync archived this record after glob().
+            continue
         if job["ref"] == f"{owner}/{path.parent.name}" and job["ref"] != original:
             if job.get("cfg"):
                 job["cfg"] = migrate_config(job["cfg"])

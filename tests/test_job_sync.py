@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from requests import HTTPError
+
 import job_sync
 import jobs
 import training
@@ -70,6 +72,59 @@ class JobSyncChecks(TestCase):
         offline = job_sync.sync()
         self.assertTrue(offline["warning"])
         self.assertEqual(offline["jobs"], [job])
+
+    def test_deleted_notebook_leaves_list_and_recovers_original_record(self):
+        job = dict(ref=REF, engine="anima", version=3, state="ERROR", created="", cfg=jobs.defaults())
+        jobs._save(job)
+        self.api.kernels_list.return_value = []
+
+        def denied(ref):
+            try:
+                raise HTTPError(response=SimpleNamespace(status_code=403))
+            except HTTPError:
+                raise ValueError("Cannot access kernel")
+
+        self.api.kernels_status.side_effect = denied
+        self.assertEqual(job_sync.sync(), dict(jobs=[], warning=""))
+        self.api.kernels_status.assert_called_once_with(REF)
+        jobs._save(job | dict(state="RUNNING"))  # Late result from a previous refresh.
+        self.assertEqual(jobs.list_jobs(), [])
+        self.assertEqual(job_sync.sync()["jobs"], [])
+        self.api.kernels_status.assert_called_once()
+        self.api.kernels_list.return_value = [self.row]
+        self.assertEqual(job_sync.sync()["jobs"], [job])
+        self.get.assert_not_called()
+
+    def test_only_reconcile_after_complete_list_and_confirmed_absence(self):
+        job = dict(ref=REF, engine="anima", version=1, state="COMPLETE", created="")
+        jobs._save(job)
+        first = [SimpleNamespace(ref=f"me/other-{i}") for i in range(100)]
+        self.api.kernels_list.side_effect = [first, ConnectionError(), None]
+        for _ in range(2):
+            result = job_sync.sync()
+            self.assertTrue(result["warning"])
+            self.assertEqual(result["jobs"], [job])
+        self.api.kernels_status.assert_not_called()
+        self.api.kernels_list.side_effect = None
+        self.api.kernels_list.return_value = []
+        self.assertEqual(job_sync.sync()["jobs"], [job])  # Still accessible by ref.
+        for error in (ConnectionError(), HTTPError(response=SimpleNamespace(status_code=401)),
+                      HTTPError(response=SimpleNamespace(status_code=500))):
+            self.api.kernels_status.side_effect = error
+            result = job_sync.sync()
+            self.assertTrue(result["warning"])
+            self.assertEqual(result["jobs"], [job])
+        self.api.kernels_status.side_effect = HTTPError(response=SimpleNamespace(status_code=404))
+        self.assertEqual(job_sync.sync()["jobs"], [])
+
+    def test_absent_local_submission_records_are_preserved(self):
+        rejected = dict(ref=REF, engine="anima", rejected=True, state="ERROR", created="")
+        pending = dict(ref=REF.replace("144403", "144404"), engine="anima", state="UNKNOWN", created="")
+        jobs._save(rejected)
+        jobs._save(pending)
+        self.api.kernels_list.return_value = []
+        self.assertCountEqual(job_sync.sync()["jobs"], [rejected, pending])
+        self.api.kernels_status.assert_not_called()
 
     def test_moss_step_config_restores_without_checkpoint_sync(self):
         ref = self.row.ref = REF.replace("anima", "moss")

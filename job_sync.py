@@ -5,6 +5,8 @@ import json
 import re
 from threading import Lock
 
+from requests import HTTPError
+
 import jobs
 
 
@@ -61,39 +63,75 @@ def _restore(ref, engine, stamp):
     return job
 
 
+def _unavailable(ref):
+    from kaggle import api
+
+    # Check the Notebook itself. An inaccessible pinned version alone is insufficient.
+    try:
+        api.kernels_status(ref)
+    except (HTTPError, ValueError) as exc:
+        # Kaggle CLI wraps 401 and 403 in ValueError, retaining the original HTTPError.
+        error = exc if isinstance(exc, HTTPError) else exc.__context__
+        if isinstance(error, HTTPError) and error.response is not None and error.response.status_code in (403, 404):
+            return True
+        raise
+    return False
+
+
 def sync():
     from kaggle import api
 
     with _syncing:
         owner = jobs._user()
-        known = {job["ref"] for job in jobs.list_jobs()}
+        local = {job["ref"]: job for job in jobs.list_jobs()}
+        remote = set()
         warnings = []
         failed = 0
         page = 1
         while True:
             try:
-                rows = api.kernels_list(mine=True, page=page, page_size=100) or []
+                rows = api.kernels_list(mine=True, page=page, page_size=100)
+                if rows is None or any(not row or not row.ref for row in rows):
+                    raise ValueError("Kaggle 任务列表不完整")
             except Exception:
                 warnings.append("Kaggle 任务列表同步失败，已保留本地记录")
                 break
             for row in rows:
-                if not row or row.ref in known or not row.ref.startswith(owner + "/"):
+                if not row.ref.startswith(owner + "/") or row.ref in remote:
+                    continue
+                remote.add(row.ref)
+                if row.ref in local:
                     continue
                 slug = row.ref.split("/", 1)[1]
                 match = _slug.fullmatch(slug)
                 if not match:
                     continue
                 try:
+                    if jobs._archive_job(row.ref, restore=True):
+                        continue
                     job = _restore(row.ref, *match.groups())
                     # Also protect a matching slug cached by another account or a concurrent submit.
                     if not (jobs.JOBS / slug / "job.json").exists():
                         jobs._save(job)
-                    known.add(row.ref)
                 except Exception:
                     failed += 1
             if len(rows) < 100:
                 break
             page += 1
+        if not warnings:
+            unverified = 0
+            for ref in local.keys() - remote:
+                job = local[ref]
+                if (job.get("rejected") or job.get("engine") == "check" or job["state"] == "UNKNOWN"
+                        or not _slug.fullmatch(ref.split("/", 1)[1])):
+                    continue
+                try:
+                    if _unavailable(ref):
+                        jobs._archive_job(ref)
+                except Exception:
+                    unverified += 1
+            if unverified:
+                warnings.append(f"{unverified} 个任务无法核实，已保留本地记录")
         if failed:
             warnings.append(f"{failed} 个云端任务未能读取或验证，请刷新重试")
         return dict(jobs=jobs.list_jobs(), warning="。".join(warnings))
