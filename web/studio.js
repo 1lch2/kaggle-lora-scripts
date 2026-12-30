@@ -35,6 +35,7 @@ const paths = {
   cloud: 'M6 18a5 5 0 0 1-1-9.9A7 7 0 0 1 18 9a4.5 4.5 0 1 1 0 9z',
   trash: 'M3 6h18M9 3h6M6 6l1 15h10l1-15M10 10v7m4-7v7',
   clock: 'M3 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0M12 7v6l4 2',
+  calculator: 'M5 2h14v20H5zM8 6h8M9 10h.5m5 0h.5M9 14h.5m5 0h.5M9 18h.5m5 0h.5',
 }
 const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`
 $$('[data-icon]').forEach((el) => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)))
@@ -299,12 +300,14 @@ function renderSlots() {
       path = cfg[slotPaths[key]]
     const title = ref && path ? ref + (path === '.' ? '' : '/' + path) : ''
     el.innerHTML = `<div class="slot-label"><span class="label" id="label-${key}">${label}${key === 'vae' && sdxl ? '（可选）' : ''}</span>
-      ${title ? '<button type="button" class="bare">清除</button>' : ''}</div>
+      ${key === 'data' ? btn('epoch-calculator', '轮数计算器', 'calculator', 'bare') : ''}
+      ${title ? '<button type="button" class="bare clear-slot">清除</button>' : ''}</div>
       <button class="slot ${title ? 'filled' : ''}" type="button" aria-labelledby="label-${key} val-${key}" title="${esc(title || hints[key])}">
       ${icon(symbols[key])}<span id="val-${key}">${esc(title || hints[key])}</span>${icon('down')}</button>`
     $('.slot', el).onclick = () => openPicker(key)
-    if (title) $('.bare', el).onclick = () => setAsset(key, '', key === 'data' ? '.' : '')
+    if (title) $('.clear-slot', el).onclick = () => setAsset(key, '', key === 'data' ? '.' : '')
   }
+  $('#epoch-calculator').onclick = openEpochCalculator
   const grouped = cfg.data_groups.length > 0
   fields.namedItem('dataset_repeats').disabled = grouped
   $('#repeat-label').textContent = grouped ? '重复次数 · 按目录' : cfg.data_zip ? '重复次数 · 无前缀时' : '重复次数 · Repeats'
@@ -327,12 +330,107 @@ function weightedSamples() {
     ? cfg.data_groups.reduce((total, g) => total + g.count * g.repeats, 0)
     : imageCount * cfg.dataset_repeats
 }
+function trainingEstimate(samples = weightedSamples()) {
+  const p = parameterValues
+  const cards = Number(fields.namedItem('num_gpus').value)
+  const accumulation = p.gradient_accumulation_steps || 1
+  const batch = cfg.train_batch_size * cards * accumulation
+  const fixed = cfg.engine === 'moss' ? p.max_train_steps
+    : p.ui_custom_params?.match(/^\s*["']?max_train_steps["']?\s*=\s*\+?([\d_]+)/m)?.[1].replaceAll('_', '')
+  const perEpoch = Math.ceil(samples * (p.reg_data_dir ? 2 : 1) / batch)
+  return { cards, accumulation, batch, fixed, perEpoch }
+}
+function openEpochCalculator() {
+  const p = parameterValues
+  const moss = cfg.engine === 'moss'
+  const samples = weightedSamples()
+  const { cards, accumulation, batch, fixed, perEpoch } = trainingEstimate()
+  if (!cfg.data_ref) return toast('请先选择训练集。')
+  if (!moss && fixed) return toast('自定义 TOML 中的 max_train_steps 会覆盖轮数，请先移除该参数。')
+  for (const key of ['dataset_repeats', 'train_batch_size', 'gradient_accumulation_steps']) {
+    if (!fields.namedItem(key).reportValidity()) return
+  }
+  if (!cfg.data_zip && !samples) return toast('尚未读到图片数量，请重新选择训练集。')
+
+  const limit = Number(fields.namedItem('max_train_epochs').max)
+  const interval = moss && perEpoch && p.save_every_n_steps
+    ? Math.max(1, Math.round(p.save_every_n_steps / perEpoch)) : p.save_every_n_epochs || 1
+  const target = moss ? Number(fixed) : perEpoch * cfg.max_train_epochs
+  const source = cfg.data_groups.length ? `${cfg.data_groups.length} 个目录合计` : `${imageCount} 张 × ${cfg.dataset_repeats} 次`
+  modal(
+    '训练轮数计算器',
+    `<form id="epoch-plan" class="block">
+      ${cfg.data_zip ? '<label>ZIP 每轮样本数（含重复次数）<input id="epoch-samples" type="number" min="1" required placeholder="仅用于估算，按各目录张数 × 重复次数求和" autofocus></label>' : ''}
+      <dl>
+        ${cfg.data_zip ? '' : pairs({ 每轮样本: source + ' = ' + samples.toLocaleString() })}
+        ${pairs({
+          训练卡数: fields.namedItem('num_gpus').selectedOptions[0].textContent,
+          有效批量: `每卡 ${cfg.train_batch_size} × ${cards} 卡${accumulation > 1 ? ' × 梯度累加 ' + accumulation : ''} = ${batch}`,
+        })}
+        <dt>每轮预计步数</dt><dd id="epoch-steps"></dd>
+      </dl>
+      <div class="fields">
+        <label>期望总步数<input id="epoch-target" type="number" min="1" required value="${target || ''}" ${cfg.data_zip ? '' : 'autofocus'}></label>
+        <label>每隔几轮保存<input id="epoch-interval" type="number" min="1" max="${limit}" required value="${Number(interval)}"></label>
+      </div>
+      <div id="epoch-result" role="status" class="notice"></div>
+      <p class="muted">按保存间隔的整数倍取最接近目标的轮数，最多 ${limit} 轮。分桶后实际步数可能有差异。${p.reg_data_dir ? '已按正则化数据等量估算。' : ''}${!moss && p.save_every_n_steps ? `保留原有的每 ${esc(p.save_every_n_steps)} 步保存设置。` : ''}</p>
+    </form>`,
+    cancel + '<button class="primary" form="epoch-plan" id="apply-epochs">填入训练配置</button>',
+  )
+  const plan = $('#epoch-plan'), result = $('#epoch-result'), apply = $('#apply-epochs')
+  const goal = $('#epoch-target'), every = $('#epoch-interval'), manual = $('#epoch-samples')
+  function calculate() {
+    const steps = manual ? trainingEstimate(manual.valueAsNumber).perEpoch : perEpoch
+    $('#epoch-steps').textContent = steps > 0 ? steps.toLocaleString() + ' 步' : '—'
+    apply.disabled = true
+    if (!plan.matches(':valid') || !Number.isSafeInteger(goal.valueAsNumber) || !Number.isSafeInteger(steps * limit)) {
+      result.textContent = `请填写正整数，保存间隔为 1–${limit} 轮。`
+      return
+    }
+    const n = every.valueAsNumber
+    const unit = n * steps
+    // Equal distances favor the shorter run.
+    const count = Math.min(Math.floor(limit / n), Math.max(1, Math.ceil(goal.valueAsNumber / unit - 0.5)))
+    const epochs = count * n
+    const total = epochs * steps
+    const diff = total - goal.valueAsNumber
+    const delta = diff ? `比目标${diff > 0 ? '多' : '少'} ${Math.abs(diff).toLocaleString()} 步` : '与目标一致'
+    result.innerHTML = `<strong>${epochs} 轮 · 约 ${total.toLocaleString()} 步</strong>
+      <p>${delta} · ${moss ? `MOSS 按步填入，每 ${unit.toLocaleString()} 步保存` : `每 ${n} 轮保存一次`}</p>`
+    if (moss && total <= p.lr_warmup_steps) {
+      result.insertAdjacentHTML('beforeend', '<p>总步数须大于学习率预热步数。</p>')
+      return
+    }
+    apply.disabled = false
+    return { epochs, total, unit, n }
+  }
+  plan.oninput = calculate
+  plan.onsubmit = e => {
+    e.preventDefault()
+    if (samples !== weightedSamples()) {
+      dialog.close()
+      return toast('训练集统计已更新，请重新计算。')
+    }
+    const next = calculate()
+    if (!next) return
+    const duration = fields.namedItem(moss ? 'max_train_steps' : 'max_train_epochs')
+    const save = fields.namedItem(moss ? 'save_every_n_steps' : 'save_every_n_epochs')
+    duration.value = moss ? next.total : next.epochs
+    if (moss) readParameter(duration)
+    save.value = moss ? next.unit : next.n
+    save.dispatchEvent(new Event('input', { bubbles: true }))
+    dialog.close()
+    toast('已填入训练配置')
+  }
+  calculate()
+  if (!manual) goal.select()
+}
 function summary() {
   const p = parameterValues
   const moss = cfg.engine === 'moss'
-  const batch = cfg.train_batch_size * cfg.num_gpus * (p.gradient_accumulation_steps || 1)
-  const fixed = moss ? p.max_train_steps : p.ui_custom_params?.match(/^\s*max_train_steps\s*=\s*(\d+)/m)?.[1]
-  const steps = fixed != null ? Number(fixed) : Math.ceil(weightedSamples() * (p.reg_data_dir ? 2 : 1) / batch) * cfg.max_train_epochs
+  const { cards, batch, fixed, perEpoch } = trainingEstimate()
+  const steps = fixed != null ? Number(fixed) : perEpoch * cfg.max_train_epochs
   const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
   $('#summary').innerHTML = pairs({
     训练方式: moss ? 'MOSS-Image · LoRA' : (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
@@ -341,8 +439,8 @@ function summary() {
     预计总步数: steps && Number.isFinite(steps) ? (fixed ? '' : '≈ ') + steps.toLocaleString() : '—',
     保存间隔: save.join(' / ') || '训练结束时',
   })
-  $('#gpu-title').textContent = 'Tesla T4 × ' + cfg.num_gpus
-  $('#hardware').textContent = cfg.num_gpus === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
+  $('#gpu-title').textContent = 'Tesla T4 × ' + cards
+  $('#hardware').textContent = cards === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
   const {pack, error: packError} = runtime
   const packState = packError ? '查询失败' : !pack ? '检查中' : pack.ready ? '已就绪' : states[pack.state] || pack.state
   $('#pack-state').textContent = (moss ? 'MOSS' : 'Kohya') + ' 包 · ' + packState

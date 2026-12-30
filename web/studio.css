@@ -684,11 +684,20 @@ input[type='checkbox'] {
   align-items: center;
   gap: 7px;
 }
+.slot-label .label {
+  margin-right: auto;
+}
 .slot-label button {
-  margin-left: auto;
   min-height: 19px;
   color: var(--accent);
   font-size: 12px;
+}
+#epoch-result strong {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+#epoch-result p {
+  margin-top: 5px;
 }
 .run {
   padding: 0;
