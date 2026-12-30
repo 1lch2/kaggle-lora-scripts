@@ -1,5 +1,4 @@
 'use strict'
-let sourceList, sourcePromise
 const scans = {}
 function remembered() {
   return JSON.parse(localStorage.getItem(draftKey + '.sources') || '{}')
@@ -9,24 +8,19 @@ function remember(ref, kind) {
   saved[ref] = Array.from(new Set([...(saved[ref] || []), kind]))
   localStorage.setItem(draftKey + '.sources', JSON.stringify(saved))
 }
-async function loadSources(refresh = false) {
-  if (!sourcePromise && (!sourceList || refresh)) {
-    sourcePromise = api('sources')
-      .then((list) => (sourceList = list.filter(item => !/\/(?:lora-next-runtime|moss-runtime|moss-t4-kernels)-[a-f0-9]{12}$/.test(item.ref))))
-      .finally(() => (sourcePromise = null))
-  }
-  return sourcePromise || sourceList
-}
 function sourceRows(items, kind) {
   const extras = remembered()
-  const merged = [...items]
+  const merged = items.filter(item => !/\/(?:lora-next-runtime|moss-runtime|moss-t4-kernels)-[a-f0-9]{12}$/.test(item.ref))
+  merged.sort(
+    (a, b) => Number(!!extras[b.ref]?.includes(kind)) - Number(!!extras[a.ref]?.includes(kind)),
+  )
+  // History ranks owned datasets, but only the live list determines membership.
   for (const [ref, kinds] of Object.entries(extras)) {
+    if (ref.split('/')[0].toLowerCase() === account.toLowerCase()) continue
     if (!merged.some((item) => item.ref === ref) && kinds.includes(kind))
       merged.push({ ref, title: ref, external: true })
   }
-  return merged.sort(
-    (a, b) => Number(!!extras[b.ref]?.includes(kind)) - Number(!!extras[a.ref]?.includes(kind)),
-  )
+  return merged
 }
 function drawSources(container, items, select, kind) {
   if (!items.length) {
@@ -36,7 +30,7 @@ function drawSources(container, items, select, kind) {
   container.innerHTML = items
     .map(
       (item) => `<button type="button" class="pick">${icon('folder')}<span>${esc(item.title)}
-    <small class="muted">${esc(item.ref)} · ${item.external ? '已引用' : (item.private ? '私有' : '公开') + ' · ' + bytes(item.bytes)}</small></span>${icon('right')}</button>`,
+    <small class="muted">${esc(item.ref)} · ${item.external ? '外部引用' : (item.private ? '私有' : '公开') + ' · ' + bytes(item.bytes)}</small></span>${icon('right')}</button>`,
     )
     .join('')
   $$('.pick', container).forEach(
@@ -58,7 +52,7 @@ async function trainingInputs(ref) {
   return api('training-inputs?ref=' + encodeURIComponent(ref) + '&ext=' + encodeURIComponent(ext) +
     '&json=' + (parameterValues.prefer_json_caption ? '1' : '0'))
 }
-async function fillRemote(key, host, refresh = false, onFiles = pickFiles) {
+function fillRemote(key, host, onFiles = pickFiles) {
   const kind = key === 'data' ? 'data' : 'model'
   const target = $('.choices', host)
   const select = async (ref) => {
@@ -74,18 +68,17 @@ async function fillRemote(key, host, refresh = false, onFiles = pickFiles) {
   field.onkeydown = (e) => {
     if (e.key === 'Enter') read.click()
   }
-  const update = async (force) => {
+  const reload = $('.reload', host)
+  reload.onclick = () => busy(reload, async () => {
     target.innerHTML = '<p class="muted">正在读取云端资源…</p>'
     try {
-      const rows = sourceRows(await loadSources(force), kind)
+      const rows = sourceRows(await api('sources'), kind)
       drawSources(target, rows, select, kind)
     } catch (e) {
       target.innerHTML = `<p class="notice">${esc(e.message)}</p>`
     }
-  }
-  const reload = $('.reload', host)
-  reload.onclick = () => busy(reload, () => update(true))
-  await update(refresh)
+  }, '正在刷新…')
+  reload.click()
 }
 function remotePanel() {
   return `<div class="block remote">${referenceInput()}
@@ -113,7 +106,7 @@ function pickExtraInput(input, field) {
   const host = $('.remote', body)
   const current = input.value.split('/').slice(0, 2)
   if (current.length === 2) $('#reference', host).value = current.join('/')
-  fillRemote(kind, host, false, (_, ref, files) => {
+  fillRemote(kind, host, (_, ref, files) => {
     let paths = files.map(f => f.path)
     if (kind === 'data') paths = dataChoices(files).map(f => f.path)
     else if (['resume', 't5_tokenizer_path'].includes(key))
@@ -320,7 +313,6 @@ function confirmDeleteDataset(item, remove, onDeleted) {
       if (input) input.disabled = false
     }
     if (confirm.isConnected) dialog.close()
-    sourceList = null
     if (runtime.pack?.dataset === item.ref) refreshEnvironment()
     onDeleted()
     const saved = remembered()
@@ -375,7 +367,7 @@ function libraryPage(kind) {
     if (e.key === 'Enter') $('#scan').click()
   }
   if (scans[kind]) renderScan(kind)
-  fillRemote(kind, $('.remote', $('#resources')), true)
+  fillRemote(kind, $('.remote', $('#resources')))
 }
 function renderScan(kind) {
   const scan = scans[kind],
@@ -434,7 +426,6 @@ function renderScan(kind) {
         })
         remember(result.ref, kind)
         delete scans[kind]
-        sourceList = null
         dialog.close()
         if (page === kind) libraryPage(kind)
         toast('已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')

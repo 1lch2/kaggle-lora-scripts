@@ -195,7 +195,7 @@ function pickCheckpointRun(job) {
   const list = $('#checkpoint-runs')
   $('#run-log').onclick = () => viewLog(job)
   action('#refresh-runs', async () => {
-    const runs = (await loadSources(true)).filter((item) =>
+    const runs = (await api('sources')).filter((item) =>
       item.private && item.ref.startsWith(job.ref + '-ckpt-') && /-ckpt-[a-f0-9]{16}$/.test(item.ref))
     if (!runs.length) {
       list.textContent = '暂无已同步的记录，请在首次保存完成后刷新。'
