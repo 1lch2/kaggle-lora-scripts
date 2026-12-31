@@ -2,7 +2,7 @@
 
 在本机浏览器里准备训练集、选择模型，交给 Kaggle 的私有 Notebook 或 Modal 工作区训练。Anima 和 SDXL 使用 [LoRA Scripts Next / Kohya](https://github.com/wochenlong/lora-scripts-next/tree/26863d6df9e72b37f3abef2b21d619f9bb8a61ed)，MOSS-Image 实验版使用 [KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer/tree/78416a26f947ea075feb1c4d48db5f069d515c02)。本机不用安装 CUDA、PyTorch 或 Node。模型和图片需自备。
 
-Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，双击 **start_webui.bat**。打开[本机工作台](http://127.0.0.1:28176)，首次未登录时按引导在浏览器授权对应 CLI。点击左下角头像切换已登录的平台。草稿和任务按平台、账号分开保存。跨平台载入预设后请重新核对权重、训练集、精度和运行计划。切换平台或关闭工作台不会中止云端训练。
+Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，双击 **start_webui.bat**。打开[本机工作台](http://127.0.0.1:28176)，按首次引导或点击左下角头像，选择「登录 Kaggle」或「登录 Modal」。在默认浏览器中核对账号并授权官方 CLI，完成后工作台会自动连接。已登录的平台可以直接切换，也可以点击「重新登录」更新本机 CLI 授权。草稿和任务按平台、账号分开保存。跨平台载入预设后请重新核对权重、训练集、精度和运行计划。切换平台或关闭工作台不会中止云端训练。
 
 ## 使用 Modal
 
@@ -12,14 +12,16 @@ Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后
 4. Anima、MOSS-Image 使用单卡 BF16 混合精度，默认 L4、单卡批量 8、分辨率 1024 px、2 核 CPU、16 GiB 主机内存，时限 120 分钟。也可选择 A10、L40S、A100 40GB。Anima 默认每轮保存。MOSS 默认每 10 步保存，保留最近 3 份，保存间隔设为 0 时仅导出最终 LoRA。
 5. 在「任务记录」查看日志、停止训练或下载「输出和检查点」。任务使用单次调用容器，结束后自动释放。正常退出会清理本次临时训练集，强制终止后由工作台同步任务时补清理。最终权重与日志放在 `lora-outputs`，中途权重和训练状态持久保存在 `lora-checkpoints`。容器中断后不会自动续训。**删除任务也会删除该任务的云端输出与检查点**，需要保留的文件请先下载。
 
+GPU 下拉框按理论性价比降序排列，默认仍选 L4。以 NVIDIA 公布的 BF16 稠密 Tensor Core 峰值除以工作区 GPU 每小时单价，再以 L4 为 1×。刷新额度会更新费率和排序，保留当前选择。实际训练吞吐量还受显存带宽、分桶和批量等因素影响，运行计划的费用估算另计 CPU 和内存。
+
 ## 第一次连接 Kaggle
 
 1. 在浏览器登录 [Kaggle](https://www.kaggle.com/)，到 [Settings](https://www.kaggle.com/settings) 按页面要求完成账号验证。如果 GPU 或 Internet 不可用，先检查手机验证和账号权限。可在 [Code](https://www.kaggle.com/code) 新建 Notebook 查看加速器选项，无需启动会话或保存版本。
 2. Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，重新打开终端确认 `uv --version` 可用。下载并解压[仓库 ZIP](https://github.com/1lch2/kaggle-lora-scripts/archive/refs/heads/main.zip)，或用 Git 克隆。
-3. 双击 **start_webui.bat**。脚本用 uv 准备 Python 3.13 和项目内的 `.venv` 并安装依赖。选择「连接 Kaggle」，在浏览器里核对账号并授权 Kaggle CLI。已登录会复用当前凭据。无需把密钥写入项目。
+3. 双击 **start_webui.bat**。脚本用 uv 准备 Python 3.13 和项目内的 `.venv` 并安装依赖。选择「登录 Kaggle」，在浏览器里核对账号并授权 Kaggle CLI。已登录会复用当前凭据。无需把密钥写入项目。
 4. 打开 [本地工作台](http://127.0.0.1:28176)，在「运行环境」核对用户名和剩余 GPU 配额。**私有环境 Dataset 显示未构建也可以开始**，新配置默认在线安装。管理端仅供本机使用，请勿暴露到公网。
 
-只想连接账号可以运行 `.\setup-kaggle.cmd`，仅检查已有登录用 `.\setup-kaggle.cmd --check`。账号不对时先关闭旧 WebUI，在浏览器切换账号，再运行 `.\kaggle.cmd auth login --force` 并重新检查。若仍是旧账号，检查是否设置了优先级更高的 API Token 或旧版 kaggle.json。参见 [Kaggle CLI 登录说明](https://github.com/Kaggle/kaggle-cli/blob/main/skills/references/auth.md)。
+账号不对时，在浏览器切换到目标账号，点击左下角头像，选择 Kaggle 下的「重新登录」。若仍是旧账号，检查是否设置了优先级更高的 API Token 或旧版 kaggle.json。参见 [Kaggle CLI 登录说明](https://github.com/Kaggle/kaggle-cli/blob/main/skills/references/auth.md)。
 
 <details>
 <summary>macOS / Linux 手动启动</summary>

@@ -1,5 +1,6 @@
 """Exercise local Modal boundaries without using cloud credentials or GPUs."""
 import json
+import subprocess
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,6 +38,32 @@ class ModalWebTests(TestCase):
             self.assertEqual(result["modal"]["username"], "m")
         self.assertEqual(self.post("preview", cfg=jobs.defaults()).status_code, 400)
         self.assertEqual(self.post("preview", cfg=self.cfg).status_code, 200)
+
+    def test_browser_login_and_reauthorization(self):
+        run = self.enterContext(patch("webui.subprocess.run"))
+        run.return_value.returncode = 0
+        kaggle = self.enterContext(patch.object(assets, "api", MagicMock()))
+        kaggle.get_config_value.return_value = "existing"
+        self.assertTrue(self.post("login", provider="kaggle").json["ok"])
+        run.assert_not_called()
+        self.assertTrue(self.post("login", provider="kaggle", force=True).json["ok"])
+        self.assertEqual(run.call_args.args[0][-4:], ["kaggle", "auth", "login", "--force"])
+        kaggle.authenticate.assert_called_once()
+        with patch.object(modal_runtime, "account", side_effect=[{"username": ""}, {"username": "new"}]), \
+                patch.object(modal_runtime, "refresh_login") as refresh:
+            self.assertTrue(self.post("login", provider="modal").json["ok"])
+            self.assertEqual(run.call_args.args[0][-3:], ["modal", "token", "new"])
+            self.assertEqual(run.call_args.kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            refresh.assert_called_once()
+
+    def test_login_rejects_overlap_and_releases_lock_after_timeout(self):
+        with patch("webui.subprocess.run", side_effect=subprocess.TimeoutExpired("login", 300)) as run:
+            with webui.transfers:
+                self.assertEqual(self.post("login", provider="modal", force=True).status_code, 400)
+                run.assert_not_called()
+            self.assertIn("超时", self.post("login", provider="modal", force=True).json["error"])
+            self.assertFalse(webui.transfers.locked())
 
     def test_confirmation_workspace_and_current_cost_required(self):
         q = dict(username="studio", rates=dict(L4=2, cpu=.05, memory=.01), remaining=4)

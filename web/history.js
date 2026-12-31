@@ -163,7 +163,7 @@ function jobHardware(job) {
 function renderJobs() {
   $('#header-tools').innerHTML = btn('refresh-jobs', '刷新任务', 'refresh')
   $('#refresh-jobs').disabled = loadingHistory
-  action('#refresh-jobs', () => refreshJobs({ sync: true, force: true }))
+  $('#refresh-jobs').onclick = () => refreshJobs({ sync: true, force: true })
   $('#jobs').innerHTML = `<div class="stack">
     ${syncWarning ? `<p class="notice">${esc(syncWarning)}</p>` : ''}
     ${jobError ? `<p class="notice">${esc(jobError)}</p>` : ''}

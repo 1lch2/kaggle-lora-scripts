@@ -19,6 +19,19 @@ def workspace():
     return w.name
 
 
+def refresh_login():
+    # Modal 1.7 caches the profile at import and the authenticated client on first use.
+    if "modal.config" not in sys.modules:
+        return
+    import modal.config
+
+    workspace.cache_clear()
+    modal.config._user_config = modal.config._read_user_config()
+    # _set_profile also exports MODAL_PROFILE, pinning subsequent CLI logins to the old profile.
+    modal.config._profile = os.environ.get("MODAL_PROFILE") or modal.config._config_active_profile()
+    modal.Client.from_env().close()
+
+
 def account():
     # Modal reads the active profile once, on import. Let the login CLI create it first.
     path = Path(os.environ.get("MODAL_CONFIG_PATH") or "~/.modal.toml").expanduser()

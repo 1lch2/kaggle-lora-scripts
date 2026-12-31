@@ -170,13 +170,14 @@
                   <dl id="summary"></dl>
                   <fieldset id="modal-plan" hidden disabled>
                     <label>单卡 GPU
-                      <select name="gpu">
-                        <option value="L4">L4 · 24 GB</option>
-                        <option value="A10">A10 · 24 GB</option>
-                        <option value="L40S">L40S · 48 GB</option>
-                        <option value="A100-40GB">A100 · 40 GB</option>
+                      <select name="gpu" aria-describedby="gpu-value-note">
+                        <option value="L4" data-bf16="121">L4 · 24 GB</option>
+                        <option value="A10" data-bf16="125">A10 · 24 GB</option>
+                        <option value="L40S" data-bf16="362.05">L40S · 48 GB</option>
+                        <option value="A100-40GB" data-bf16="312">A100 · 40 GB</option>
                       </select>
                     </label>
+                    <p class="param-note" id="gpu-value-note">正在读取 GPU 费率…</p>
                     <div class="fields">
                       <label>CPU 核数<input type="number" name="cpu" min="1" max="8" required /></label>
                       <label>内存 (GiB)<input type="number" name="memory_gib" min="8" max="128" required /></label>

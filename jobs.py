@@ -361,7 +361,7 @@ def _user():
     from kaggle import api
     user = api.get_config_value("username")
     if not user or not re.fullmatch(r"[\w-]+", user, re.ASCII):
-        raise ValueError("请先使用 setup-kaggle.cmd 连接 Kaggle 账号")
+        raise ValueError("请先点击左下角头像登录 Kaggle")
     return user
 
 
@@ -503,6 +503,20 @@ _streams = {}
 _stream_lock = Lock()
 
 
+def display_log(text):
+    """Hide GPU samples without dropping progress printed on the same line."""
+    if "LORA_GPU " not in text:
+        return text
+    lines = []
+    for line in text.splitlines(keepends=True):
+        if "LORA_GPU " in line:
+            line = re.sub(r"LORA_GPU \{.*?\}\}", "", line)
+            if not line.strip():
+                continue
+        lines.append(line)
+    return "".join(lines)
+
+
 def _collect_metrics(line, series, marker):
     for part in line.split(marker)[1:]:
         try:
@@ -534,7 +548,9 @@ def _follow(version, lines, charts):
             with _stream_lock:
                 for marker, series in charts.items():
                     _collect_metrics(line, series, marker)
-                lines.append(line.rstrip()[-4096:])
+                visible = display_log(line)
+                if visible:
+                    lines.append(visible.rstrip()[-4096:])
     except Exception:
         with _stream_lock:
             lines.append("实时日志连接中断，请刷新日志。")
@@ -570,6 +586,8 @@ def _read_log(ref, marker=None):
     series = {}
     if marker:
         _collect_metrics(raw, series, marker)
+    else:
+        raw = display_log(raw)
     return job, raw[-160000:] or job.get("detail") or "暂无日志", series
 
 

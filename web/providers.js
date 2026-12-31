@@ -61,29 +61,46 @@ function showProviders() {
     return `<section ${current ? 'aria-current="true"' : ''}>
       <h2><span class="avatar ${key}" aria-hidden="true">${key === 'modal' ? 'M' : 'k'}</span>${name}</h2>
       <p>${detail}</p><p class="muted">${esc(info)}</p>
-      <button id="select-${key}" ${current ? 'disabled' : 'class="primary"'}>
-      ${current ? '正在使用' : user?.username ? '切换到 ' + name : '连接 ' + name}</button>
+      <div class="actions">
+        <button id="select-${key}" ${current ? 'disabled' : 'class="primary"'}>
+          ${current ? '正在使用' : user?.username ? '切换到 ' + name : '登录 ' + name}</button>
+        ${user?.username ? btn('login-' + key, '重新登录', '', 'bare') : ''}
+      </div>
     </section>`
   }).join('')
   modal(provider ? '切换算力提供商' : '选择算力提供商',
     `<div class="block"><div class="providers">${cards}</div>
-      <p class="muted" id="connect-status">请在浏览器中授权官方 CLI。连接后可通过账号头像切换平台，已提交的任务会继续运行。</p></div>`,
+      <p class="muted" id="connect-status" role="status">登录时会在默认浏览器打开官方授权页。重新登录会更新本机 CLI 的登录信息，已提交的任务会继续运行。</p></div>`,
     btn('refresh-accounts', '重新检测登录', 'refresh'), true)
   action('#refresh-accounts', async () => {
     accounts = await api('accounts')
     if (dialog.open && $('#connect-status')) showProviders()
   })
+  function select(key) {
+    localStorage.setItem(providerKey, key)
+    location.reload()
+  }
+  async function login(key, force) {
+    const status = $('#connect-status')
+    const controls = $$('.providers button:enabled, #refresh-accounts:enabled')
+    controls.forEach(el => { el.disabled = true })
+    status.textContent = `请在默认浏览器中核对账号并授权 ${providerNames[key]}，完成后将自动进入工作台。最多等待 5 分钟。`
+    try {
+      await api('login', { provider: key, force })
+      if (!provider || key === provider || (status.isConnected && dialog.open)) select(key)
+      else accounts = await api('accounts')
+    } finally {
+      controls.forEach(el => { el.disabled = false })
+      status.textContent = '请确认浏览器已完成授权，然后重新检测登录或重试。'
+    }
+  }
   for (const key of Object.keys(providerNames)) {
-    action('#select-' + key, async () => {
-      if (!accounts?.[key].username) {
-        const status = $('#connect-status')
-        status.textContent = '请在浏览器完成官方 CLI 授权，随后工作台将自动连接。'
-        await api('login', { provider: key })
-        if (!status.isConnected || !dialog.open) return
-      }
-      localStorage.setItem(providerKey, key)
-      location.reload()
-    }, '等待授权…')
+    if (accounts?.[key].username) {
+      $('#select-' + key).onclick = () => select(key)
+      action('#login-' + key, () => login(key, true), '等待授权…')
+    } else {
+      action('#select-' + key, () => login(key, false), '等待授权…')
+    }
   }
 }
 
@@ -103,6 +120,31 @@ function presetForProvider(data) {
   return { ...result, ...(provider === 'modal' ? modelDefaults[data.engine] : data.engine === 'anima' ? remoteWeights : {}) }
 }
 
+function updateGpuOptions(rates) {
+  const select = fields.namedItem('gpu')
+  const options = [...select.options]
+  const note = $('#gpu-value-note')
+  if (!options.every(o => Number.isFinite(rates?.[o.value]) && rates[o.value] > 0)) {
+    for (const option of options) option.removeAttribute('label')
+    note.removeAttribute('title')
+    note.textContent = '费率暂不可用，刷新额度后可比较性价比。'
+    return
+  }
+  // NVIDIA dense BF16 Tensor Core TFLOPS per GPU dollar/hour, without structured sparsity.
+  const value = option => Number(option.dataset.bf16) / rates[option.value]
+  const baseline = value(options.find(o => o.value === 'L4'))
+  const selected = select.value
+  options.sort((a, b) => value(b) - value(a))
+  for (const option of options) {
+    const factor = (value(option) / baseline).toFixed(2)
+    option.label = `${option.text} · ${money(rates[option.value])}/h · ${factor}×`
+  }
+  select.replaceChildren(...options)
+  select.value = selected
+  note.textContent = '按理论性价比降序排列，L4 为 1×。'
+  note.title = 'BF16 稠密峰值 ÷ GPU 每小时费用，不含 CPU 和内存。实际训练速度受模型和批量等因素影响。'
+}
+
 function modalEstimate(c) {
   const { gpu, cpu, memory_gib } = c.modal
   const rates = quota?.rates
@@ -113,7 +155,8 @@ function modalEstimate(c) {
 function modalSummary() {
   const { hourly, total } = modalEstimate(cfg)
   $('#gpu-title').textContent = cfg.modal.gpu + ' × 1'
-  $('#hardware').textContent = 'Modal · 单卡训练 · BF16'
+  const peak = fields.namedItem('gpu').selectedOptions[0]?.dataset.bf16
+  $('#hardware').textContent = 'Modal · 单卡 BF16' + (peak ? ` · 峰值 ${peak} TFLOPS` : '')
   $('#modal-cost').innerHTML = pairs({ 每小时预计: money(hourly), 按时限预计: money(total) })
   $('#hint').textContent = runtime.error || (runtime.pack && !runtime.pack.ready
     ? '请先到「运行环境」检查镜像并部署训练入口'

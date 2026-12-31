@@ -36,7 +36,6 @@ app.config.update(MAX_CONTENT_LENGTH=2_000_000, TRUSTED_HOSTS=[HOST, "localhost"
 app.json.ensure_ascii = False
 preset_lock = Lock()
 transfers = Lock()
-login_lock = Lock()
 
 
 def is_modal():
@@ -88,7 +87,7 @@ def failure(exc):
         return jsonify(error=f"Modal 请求失败（{type(exc).__name__}），请检查登录、网络及运行环境"), 502
     if isinstance(exc, RequestException):
         code = exc.response.status_code if exc.response is not None else 0
-        info = {401:"请重新运行 setup-kaggle.cmd 授权", 403:"无权访问或资源不存在",
+        info = {401:"请点击左下角头像重新登录 Kaggle", 403:"无权访问或资源不存在",
                 404:"找不到对应资源", 429:"请求过于频繁，请稍后重试"}.get(code, "请检查网络或代理后重试")
         return jsonify(error=f"Kaggle 请求失败 {code or ''} · {info}"), 502
     if isinstance(exc, (ValueError, RuntimeError, FileNotFoundError, PermissionError)):
@@ -125,28 +124,39 @@ def accounts():
 @app.post("/api/login")
 def login():
     provider = request.json.get("provider")
-    if provider not in ("modal", "kaggle"):
+    force = request.json.get("force", False)
+    if provider not in ("modal", "kaggle") or type(force) is not bool:
         abort(400)
-    if not login_lock.acquire(blocking=False):
-        raise ValueError("请先完成正在进行的浏览器授权")
+    if not transfers.acquire(blocking=False):
+        raise ValueError("正在登录、传输文件或提交任务，请等待完成")
     try:
-        account = modal_runtime.account() if provider == "modal" else kaggle_account()
-        if account["username"]:
+        account = modal_runtime.account if provider == "modal" else kaggle_account
+        if not force and account()["username"]:
             return {"ok": True}
-        args = ["modal", "setup"] if provider == "modal" else ["kaggle", "auth", "login"]
-        # The CLI owns browser authorization. Never return its URLs, codes or output to JS.
-        result = subprocess.run([sys.executable, "-X", "utf8", "-m", *args],
-                                creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0)
+        args = ["modal", "token", "new"] if provider == "modal" else ["kaggle", "auth", "login"]
+        if provider == "kaggle" and force:
+            args.append("--force")
+        # Authorization happens in the default browser. CLI output may include one-time codes.
+        try:
+            result = subprocess.run([sys.executable, "-X", "utf8", "-m", *args], timeout=300,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except subprocess.TimeoutExpired:
+            raise ValueError("登录超时，请检查默认浏览器和网络后重试") from None
         if result.returncode:
-            raise ValueError("CLI 登录未完成，请重试")
-        if provider == "kaggle":
-            try:
+            raise ValueError("登录未完成，请检查默认浏览器和网络后重试")
+        try:
+            if provider == "modal":
+                modal_runtime.refresh_login()
+            else:
                 assets.api.authenticate()
-            except SystemExit:
-                raise ValueError("未能读取 Kaggle 登录，请重启工作台") from None
+        except (Exception, SystemExit):
+            raise ValueError("无法读取新登录，请检查本机 CLI 配置后重试") from None
+        if not account()["username"]:
+            raise ValueError("未能确认登录账号，请检查网络后重新检测登录")
         return {"ok": True}
     finally:
-        login_lock.release()
+        transfers.release()
 
 
 @app.get("/api/config")
@@ -174,7 +184,7 @@ def quota():
     from kaggle import api
     user = api.get_config_value("username")
     if not user:
-        raise ValueError("尚未登录，请运行 setup-kaggle.cmd，完成后重启 WebUI")
+        raise ValueError("尚未登录，请点击左下角头像登录 Kaggle")
     result = api.quota_view()
     q = result.gpu_quota
     if q is None:
@@ -207,14 +217,14 @@ def environment():
 def build():
     if request.json.get("confirm") != "CPU":
         abort(400)
-    if is_modal():
-        if not transfers.acquire(blocking=False):
-            raise RuntimeError("正在传输文件或部署，请等待完成")
-        try:
+    if not transfers.acquire(blocking=False):
+        raise RuntimeError("正在登录、传输文件或提交任务，请等待完成")
+    try:
+        if is_modal():
             return modal_runtime.deploy(request.json["engine"], request.json["workspace"])
-        finally:
-            transfers.release()
-    return environment_pack().build()
+        return environment_pack().build()
+    finally:
+        transfers.release()
 
 
 @app.get("/api/sources")
@@ -373,25 +383,23 @@ def preview():
 @app.post("/api/submit")
 def submit():
     data = request.json
-    if is_modal():
-        if data.get("confirm") != "MODAL":
-            raise ValueError("请确认上传并使用 Modal GPU")
-        cfg = jobs.normalize(data["cfg"])
-        if cfg.get("provider") != "modal":
-            raise ValueError("请核对 Modal 运行设置")
-        if not transfers.acquire(blocking=False):
-            raise RuntimeError("正在传输文件或提交任务，请等待完成")
-        try:
+    modal = is_modal()
+    if modal and data.get("confirm") != "MODAL":
+        raise ValueError("请确认上传并使用 Modal GPU")
+    if not modal and data.get("confirm") != "T4":
+        raise ValueError("请确认使用 T4 额度")
+    cfg = jobs.normalize(data["cfg"])
+    if modal != (cfg.get("provider") == "modal"):
+        raise ValueError("请核对算力提供商")
+    if not transfers.acquire(blocking=False):
+        raise RuntimeError("正在登录、传输文件或提交任务，请等待完成")
+    try:
+        if modal:
             cost = modal_runtime.check_budget(cfg, data)
             return job_backend().submit(cfg, cost, expected_workspace=data["workspace"])
-        finally:
-            transfers.release()
-    if request.json.get("confirm") != "T4":
-        raise ValueError("请确认使用 T4 额度")
-    cfg = jobs.normalize(request.json["cfg"])
-    if cfg.get("provider") == "modal":
-        raise ValueError("请切换到 Modal 提交")
-    return jobs.submit(cfg)
+        return jobs.submit(cfg)
+    finally:
+        transfers.release()
 
 
 @app.get("/api/jobs")

@@ -355,7 +355,8 @@ function libraryPage(kind) {
     <div class="resource-grid"><article class="block"><h2 data-icon>${icon('folder')}本地${titles[kind]}</h2>
     <label>本机路径<input id="local-path" placeholder="${data ? '粘贴训练集文件夹或 ZIP 路径' : '粘贴文件夹或 .safetensors 文件路径'}"></label>
     <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', data && !onModal ? '准备上传' : '扫描预览', 'images', 'primary')}</div>
-    <p class="muted">${hint}</p>
+    <p class="muted">${hint}${data && !onModal
+      ? '<small class="param-note">请勿在训练集中包含 NSFW 内容，Kaggle 会删除违规数据集。</small>' : ''}</p>
     </article><article>${onModal ? modalSourcePanel(data) : remotePanel()}</article></div><div id="scanned"></div></div>`
   const input = $('#local-path')
   input.value = scans[kind]?.path || ''

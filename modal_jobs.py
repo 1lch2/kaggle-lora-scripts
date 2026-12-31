@@ -331,7 +331,7 @@ def _log(job, marker=None):
             jobs._collect_metrics(pending.decode("utf8", "replace"), points, marker)
     except FileNotFoundError:
         pass
-    return tail.decode("utf8", "replace")[-160000:] or job["detail"] or "暂无训练日志", points
+    return jobs.display_log(tail.decode("utf8", "replace"))[-160000:] or job["detail"] or "暂无训练日志", points
 
 
 def logs(ref):

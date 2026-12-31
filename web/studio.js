@@ -191,10 +191,17 @@ function updateQuota(q) {
   $('#connection').textContent = providerNames[provider] + ' 已连接'
   $('#connection').className = 'small connected'
   $('#username').textContent = q.username
-  if (provider === 'modal') summary()
+  if (provider === 'modal') {
+    updateGpuOptions(q.rates)
+    summary()
+  }
   if (page === 'env') renderEnv()
 }
 async function refreshQuota() {
+  const button = $('#refresh-quota')
+  if (!cfg || button.disabled) return
+  button.disabled = true
+  button.setAttribute('aria-busy', 'true')
   try {
     updateQuota(await api('quota'))
   } catch (e) {
@@ -204,8 +211,14 @@ async function refreshQuota() {
     $('#reset').textContent = e.message
     quota = null
     $('#meter').value = 0
-    if (provider === 'modal') summary()
+    if (provider === 'modal') {
+      updateGpuOptions(null)
+      summary()
+    }
     if (page === 'env') renderEnv()
+  } finally {
+    button.disabled = false
+    button.removeAttribute('aria-busy')
   }
 }
 $('#refresh-quota').onclick = () => refreshQuota()

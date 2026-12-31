@@ -127,6 +127,19 @@ class JobChecks(TestCase):
             self.assertEqual(jobs.metrics("me/job", "LORA_GPU ")["series"],
                              {"0/power": [(0,0),(5,65.2)], "1/power": [(0,18)]})
 
+    def test_gpu_samples_hidden_in_live_and_completed_logs(self):
+        sample = 'LORA_GPU {"step":5,"values":{"0/power":65.2}}'
+        events = [{"data": "start\n" + sample + "\n"}, {"data": sample},
+                  {"data": "step 2/20" + sample}, {"data": "warning"}]
+        self.api.kernels_logs_stream.return_value = iter(events)
+        lines, charts = jobs.deque(maxlen=3), {"LORA_GPU ": {}}
+        jobs._follow("me/job/1", lines, charts)
+        self.assertEqual(list(lines), ["start", "step 2/20", "warning"])
+        self.assertEqual(charts["LORA_GPU "]["0/power"], {5: 65.2})
+        self.api.kernels_logs.return_value = json.dumps(events)
+        with patch.object(jobs, "_lookup", return_value=dict(engine="anima", state="COMPLETE", ref="me/job", version=1)):
+            self.assertEqual(jobs.logs("me/job"), "start\nstep 2/20\nwarning")
+
     def test_generated_notebook_matches_preview(self):
         self.enterContext(patch.object(env_pack, "status", return_value={"ready": True}))
         for engine in ("sdxl", "anima"):

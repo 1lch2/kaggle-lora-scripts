@@ -186,12 +186,14 @@ class ModalJobTests(TestCase):
     def test_output_checkpoint_isolation_metrics_deletion(self):
         ref = self.submit()["ref"]
         root = "/" + mj._id(ref) + "/"
-        self.out.files[root + "train.log"] = b'LORA_GPU {"step":2,"values":{"busy":50}}\n'
+        self.out.files[root + "train.log"] = (b'start\nLORA_GPU {"step":2,"values":{"busy":50}}\n'
+                                              b'LORA_TB {"step":1,"values":{"loss":0.2}}\nfinished')
         self.out.files[root + "weights.safetensors"] = b"final"
         self.out.files[root + "../bad.txt"] = b"bad"
         self.checkpoints.files[root + "step/1.safetensors"] = b"checkpoint"
         self.checkpoints.files["/other/secret.pt"] = b"untouched"
         self.assertEqual(mj.metrics(ref, "LORA_GPU ")["series"], {"busy": [(2, 50)]})
+        self.assertEqual(mj.logs(ref), 'start\nLORA_TB {"step":1,"values":{"loss":0.2}}\nfinished')
         with self.assertRaisesRegex(ValueError, "已经结束"):
             mj.delete(ref)
         self.assertEqual(mj.outputs(ref)["files"],
