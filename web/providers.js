@@ -1,7 +1,7 @@
 'use strict'
 const providerNames = { kaggle: 'Kaggle', modal: 'Modal' }
 const providerKey = 'lora.studio.provider'
-let provider, accounts, modelDefaults
+let provider, accounts, modelDefaults, pendingLogin
 
 const workspaceName = () => account + ' / ' + accounts.modal.environment
 const money = value => Number.isFinite(value) ? '$' + value.toFixed(2) : '—'
@@ -50,6 +50,43 @@ async function initProvider() {
   return true
 }
 
+function showPairingCode(code) {
+  const panel = $('#modal-pairing')
+  if (!panel) return
+  panel.innerHTML = `<div class="actions">
+    <strong>Modal 登录配对码</strong><code id="pairing-code">${esc(code)}</code>${btn('copy-pairing', '复制配对码')}
+    </div><p>请在本次打开的 Modal 授权页输入此码，完成配对。</p>`
+  panel.hidden = false
+  const copy = $('#copy-pairing')
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code)
+      copy.textContent = '已复制'
+    } catch {
+      copy.textContent = '请手动复制'
+    }
+  }
+  if (dialog.open) panel.scrollIntoView({ block: 'nearest' })
+}
+
+async function pollPairing(login) {
+  if (pendingLogin !== login) return
+  const result = await api('login/pairing', { login_id: login.id }).catch(() => null)
+  if (pendingLogin !== login) return
+  if (!result?.code) return setTimeout(() => pollPairing(login), 800)
+  login.code = result.code
+  showPairingCode(login.code)
+}
+
+function showLoginProgress() {
+  const { key, code } = pendingLogin
+  pendingLogin.controls = $$('.providers button:enabled, #refresh-accounts:enabled')
+  pendingLogin.controls.forEach(el => { el.disabled = true })
+  const hint = key === 'modal' ? '如需配对，请回到这里查看配对码。' : ''
+  $('#connect-status').textContent = `请在默认浏览器中核对账号并授权 ${providerNames[key]}。${hint}授权后将自动进入工作台。最多等待 5 分钟。`
+  if (code) showPairingCode(code)
+}
+
 function showProviders() {
   const cards = Object.entries(providerNames).map(([key, name]) => {
     const user = accounts?.[key]
@@ -70,8 +107,10 @@ function showProviders() {
   }).join('')
   modal(provider ? '切换算力提供商' : '选择算力提供商',
     `<div class="block"><div class="providers">${cards}</div>
+      <div class="notice" id="modal-pairing" role="status" hidden></div>
       <p class="muted" id="connect-status" role="status">登录时会在默认浏览器打开官方授权页。重新登录会更新本机 CLI 的登录信息，已提交的任务会继续运行。</p></div>`,
     btn('refresh-accounts', '重新检测登录', 'refresh'), true)
+  if (pendingLogin) showLoginProgress()
   action('#refresh-accounts', async () => {
     accounts = await api('accounts')
     if (dialog.open && $('#connect-status')) showProviders()
@@ -81,18 +120,25 @@ function showProviders() {
     location.reload()
   }
   async function login(key, force) {
-    const status = $('#connect-status')
-    const controls = $$('.providers button:enabled, #refresh-accounts:enabled')
-    controls.forEach(el => { el.disabled = true })
-    status.textContent = `请在默认浏览器中核对账号并授权 ${providerNames[key]}，完成后将自动进入工作台。最多等待 5 分钟。`
+    const id = key === 'modal' ? crypto.randomUUID() : undefined
+    pendingLogin = { key, id }
+    showLoginProgress()
     try {
-      await api('login', { provider: key, force })
-      if (!provider || key === provider || (status.isConnected && dialog.open)) select(key)
-      else accounts = await api('accounts')
+      const result = api('login', { provider: key, force, login_id: id })
+      if (id) pollPairing(pendingLogin)
+      await result
     } finally {
-      controls.forEach(el => { el.disabled = false })
-      status.textContent = '请确认浏览器已完成授权，然后重新检测登录或重试。'
+      pendingLogin.controls.forEach(el => { el.disabled = false })
+      pendingLogin = null
+      const status = $('#connect-status')
+      if (status) {
+        $('#modal-pairing').hidden = true
+        $('#modal-pairing').replaceChildren()
+        status.textContent = '请确认浏览器已完成授权，然后重新检测登录或重试。'
+      }
     }
+    if (!provider || key === provider || ($('#connect-status') && dialog.open)) select(key)
+    else accounts = await api('accounts')
   }
   for (const key of Object.keys(providerNames)) {
     if (accounts?.[key].username) {

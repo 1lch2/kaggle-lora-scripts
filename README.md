@@ -6,6 +6,8 @@ Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后
 
 ## 使用 Modal
 
+如果 Modal 授权页要求输入终端里的配对码，请切回工作台，在「选择算力提供商」或「切换算力提供商」弹窗中点击「复制配对码」，粘贴到本次打开的 Modal 授权页。等待授权期间如果关掉了弹窗，点击左下角头像即可重新查看。
+
 1. 在 [Modal](https://modal.com/) 完成信用卡验证并设置消费限制。工作台按 Starter 每月 30 美元和本月已抵扣额度估算剩余金额。提交前会按所选 GPU、CPU、主机内存和时限估价。实际费用、账单延迟和消费上限以 [Modal 账单](https://modal.com/settings/usage) 为准。
 2. 在「运行环境」检查当前工作区的 `main` 环境。首次部署需要已有两个命名镜像 `lora-kohya:26863d6df9e7` 和 `lora-moss:78416a26f947`。点击「部署训练入口」或「更新训练入口」会准备存储卷、部署私有应用 `lora-studio` 并通过 CPU 检查两个训练环境。部署不申请 GPU。
 3. 在「模型库」核对 `lora-models` 中的底模、文本编码器和 VAE，训练时只读挂载。选择本机图文对或普通 ZIP。确认提交后才会把选中的图文对或完整 ZIP 上传到 `lora-inputs`。重启工作台后需重新选择训练集。

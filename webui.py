@@ -7,7 +7,7 @@ import sys
 import webbrowser
 from datetime import timezone
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.request import ProxyHandler, build_opener
 
 from flask import Flask, Response, abort, jsonify, request
@@ -36,6 +36,7 @@ app.config.update(MAX_CONTENT_LENGTH=2_000_000, TRUSTED_HOSTS=[HOST, "localhost"
 app.json.ensure_ascii = False
 preset_lock = Lock()
 transfers = Lock()
+pairing_codes = {}
 
 
 def is_modal():
@@ -121,11 +122,42 @@ def accounts():
     return dict(kaggle=kaggle_account(), modal=modal_runtime.account())
 
 
+@app.post("/api/login/pairing")
+def login_pairing():
+    login_id = request.json.get("login_id")
+    if not isinstance(login_id, str) or not login_id:
+        abort(400)
+    return {"code": pairing_codes.get(login_id, "")}
+
+
+def modal_login(command, login_id, **options):
+    # Drain stdout while the CLI waits for browser approval. Only publish the pairing prompt.
+    def read_output(stream):
+        for line in stream:
+            match = re.fullmatch(r"Enter this code: ([A-Za-z0-9_-]{1,64})", line.strip())
+            if match:
+                pairing_codes[login_id] = match[1]
+
+    with subprocess.Popen(command, **options, stdout=subprocess.PIPE, encoding="utf8",
+                          errors="replace", env={**os.environ, "NO_COLOR": "1"}) as process:
+        reader = Thread(target=read_output, args=(process.stdout,), daemon=True)
+        reader.start()
+        try:
+            return process.wait(timeout=300)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            reader.join()
+            pairing_codes.pop(login_id, None)
+
+
 @app.post("/api/login")
 def login():
     provider = request.json.get("provider")
     force = request.json.get("force", False)
-    if provider not in ("modal", "kaggle") or type(force) is not bool:
+    login_id = request.json.get("login_id", "")
+    if provider not in ("modal", "kaggle") or type(force) is not bool or not isinstance(login_id, str):
         abort(400)
     if not transfers.acquire(blocking=False):
         raise ValueError("正在登录、传输文件或提交任务，请等待完成")
@@ -136,14 +168,17 @@ def login():
         args = ["modal", "token", "new"] if provider == "modal" else ["kaggle", "auth", "login"]
         if provider == "kaggle" and force:
             args.append("--force")
-        # Authorization happens in the default browser. CLI output may include one-time codes.
+        command = [sys.executable, "-X", "utf8", "-u", "-m", *args]
+        options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:
-            result = subprocess.run([sys.executable, "-X", "utf8", "-m", *args], timeout=300,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            if provider == "modal" and login_id:
+                returncode = modal_login(command, login_id, **options)
+            else:
+                returncode = subprocess.run(command, timeout=300, stdout=subprocess.DEVNULL, **options).returncode
         except subprocess.TimeoutExpired:
             raise ValueError("登录超时，请检查默认浏览器和网络后重试") from None
-        if result.returncode:
+        if returncode:
             raise ValueError("登录未完成，请检查默认浏览器和网络后重试")
         try:
             if provider == "modal":

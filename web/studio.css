@@ -313,6 +313,15 @@ progress::-moz-progress-bar {
 .providers .actions {
   margin-top: auto;
 }
+#pairing-code {
+  color: var(--ink);
+  font: 700 24px/1.4 Consolas, monospace;
+  letter-spacing: .1em;
+  user-select: all;
+}
+#modal-pairing p {
+  margin-top: 6px;
+}
 .connected:before,
 .tag:before {
   content: '';

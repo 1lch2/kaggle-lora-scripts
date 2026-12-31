@@ -4,6 +4,7 @@ import subprocess
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -80,6 +81,46 @@ class ModalWebTests(TestCase):
                 run.assert_not_called()
             self.assertIn("超时", self.post("login", provider="modal", force=True).json["error"])
             self.assertFalse(webui.transfers.locked())
+
+    def test_modal_pairing_only_visible_during_matching_login(self):
+        def pairing(login_id):
+            return self.post("login/pairing", login_id=login_id).json
+
+        def output():
+            yield "Open the authorization URL in your browser\n"
+            yield "Enter this code: TEST-1234\r\n"
+            yield "Do not forward other output\n"
+            drained.set()
+
+        def wait(timeout=None):
+            if timeout is None:  # Reaping a timed-out process
+                return -1
+            self.assertTrue(drained.wait(2))
+            self.assertEqual(pairing("another"), {"code": ""})
+            self.assertEqual(pairing("current"), {"code": "TEST-1234"})
+            if expire:
+                raise subprocess.TimeoutExpired("login", timeout)
+            return 0
+
+        for expire in (False, True):
+            drained = Event()
+            with self.subTest(expire=expire), patch("webui.subprocess.Popen") as popen, \
+                    patch.object(modal_runtime, "refresh_login"), \
+                    patch.object(modal_runtime, "account", return_value={"username": "new"}):
+                process = popen.return_value.__enter__.return_value
+                process.stdout = output()
+                process.wait.side_effect = wait
+                process.poll.return_value = None if expire else 0
+                response = self.post("login", provider="modal", force=True, login_id="current")
+                self.assertEqual(popen.call_args.args[0][-3:], ["modal", "token", "new"])
+                self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                if expire:
+                    process.kill.assert_called_once()
+                    self.assertIn("超时", response.json["error"])
+                else:
+                    self.assertTrue(response.json["ok"])
+                self.assertEqual(pairing("current"), {"code": ""})
+                self.assertFalse(webui.transfers.locked())
 
     def test_confirmation_workspace_and_current_cost_required(self):
         q = dict(username="studio", rates=dict(L4=2, cpu=.05, memory=.01), remaining=4)
