@@ -11,6 +11,26 @@ from tempfile import TemporaryDirectory
 _CLOUD = Path(__file__).resolve().parent
 
 
+def anima_tail_blocks(cfg, plan):
+    """Estimate the number of trailing Anima blocks whose activations fit alongside the batch."""
+    settings = plan["settings"]
+    if not (settings.get("gradient_checkpointing") and settings.get("cache_latents")
+            and settings.get("cache_text_encoder_outputs") and settings.get("mixed_precision") == "bf16"):
+        return 0
+    if any(settings.get(k) for k in ("blocks_to_swap", "cpu_offload_checkpointing",
+                                     "unsloth_offload_checkpointing")):
+        return 0
+
+    # PyTorch allocation budgets in GiB, leaving room for the allocator and CUDA.
+    budget = {"L4": 17, "A10": 17, "A100-40GB": 30, "L40S": 35}.get(cfg["modal"]["gpu"], 0)
+    width = cfg["resolution"]
+    load = settings["train_batch_size"] * width * (cfg["height"] or width) / 1024**2
+    # L40S at 1024px: batch 4 used 9.62 GiB with full checkpointing, 34.58 with
+    # 14 blocks retained. Batch 8 used 14.89 GiB with full checkpointing.
+    baseline = 4 + 1.4 * load
+    return max(0, min(14, int((budget - baseline) / (0.45 * load))))
+
+
 def _load(scope, *names):
     # These same fixed snippets run in one shared namespace in training.ipynb.
     for name in names:
@@ -43,8 +63,9 @@ def _anima(scope, folder, stack):
         scope["start_tensorboard"](folder)
         stack.callback(scope["stop_tensorboard"])
     config = scope["prepare_run"](folder)
+    tail = anima_tail_blocks(scope["STUDIO_CONFIG"], scope["PLAN"])
     entry = scope["anima_entry"](stack, scope["REPO"], scope["ENTRIES"]["anima"], {},
-                                  (_CLOUD / "profile_step.py").read_text("utf8"), keep_tail=False)
+                                  (_CLOUD / "profile_step.py").read_text("utf8"), modal_tail_blocks=tail)
     scope["run"]([scope["PYTHON"], entry, "--config_file", config])
     final = folder / (scope["OUTPUT_NAME"] + "." + scope["SETTINGS"]["save_model_as"])
     if not final.is_file() or not final.stat().st_size:

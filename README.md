@@ -14,6 +14,10 @@ Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后
 
 GPU 下拉框按理论性价比降序排列，默认仍选 L4。以 NVIDIA 公布的 BF16 稠密 Tensor Core 峰值除以工作区 GPU 每小时单价，再以 L4 为 1×。刷新额度会更新费率和排序，保留当前选择。实际训练吞吐量还受显存带宽、分桶和批量等因素影响，运行计划的费用估算另计 CPU 和内存。
 
+Modal Anima 开启梯度检查点时，工作台根据 GPU、单卡批量和目标宽高估算可保留中间激活的末尾层数，最多 14 层，减少反向传播时的重复计算。运行计划、TOML 预览和提交确认都会显示预计值。保留 0 层时沿用原有梯度检查点设置。关闭梯度检查点、关闭潜变量或文本编码器输出缓存、启用块交换或检查点卸载时，自动优化不生效。Kaggle 沿用原有 T4 优化。
+
+已有部署请在「运行环境」点击「更新训练入口」。旧版入口仍能训练，更新前不会自动保留激活。L40S、1024×1024、Batch 4 已实测保留末 14 层，其余组合按显存预算估算。实际显存还受 LoRA Rank、优化器和训练参数影响。
+
 ## 第一次连接 Kaggle
 
 1. 在浏览器登录 [Kaggle](https://www.kaggle.com/)，到 [Settings](https://www.kaggle.com/settings) 按页面要求完成账号验证。如果 GPU 或 Internet 不可用，先检查手机验证和账号权限。可在 [Code](https://www.kaggle.com/code) 新建 Notebook 查看加速器选项，无需启动会话或保存版本。

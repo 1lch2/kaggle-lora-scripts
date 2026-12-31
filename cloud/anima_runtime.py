@@ -23,16 +23,18 @@ def keep_anima_tail(gpu, plan):
                 "blocks_to_swap", "cpu_offload_checkpointing", "unsloth_offload_checkpointing")))
 
 
-def _anima_trainer(source, staged, keep_tail):
+def _anima_trainer(source, staged, keep_tail, modal_tail_blocks=0):
     # The wrapper has already exported both TOMLs with the original mount paths.
     names = {"MODEL": "pretrained_model_name_or_path", "VAE": "vae", "QWEN3": "qwen3"}
     updates = "\n".join(f"        args.{names[key]} = {path!r}" for key, path in staged.items())
     source = _insert(source, "    def train(self, args):", after=updates)
-    if keep_tail:
+    if keep_tail or modal_tail_blocks:
+        count = 2 if keep_tail else modal_tail_blocks
+        message = "Anima T4 · 末尾两个 Block 保留激活" if keep_tail else f"Anima Modal · 末尾 {count} 个 Block 保留激活"
         source = _insert(source, "                unet.enable_gradient_checkpointing()",
-                         after="                for block in unet.blocks[-2:]:\n"
+                         after=f"                for block in unet.blocks[-{count}:]:\n"
                                "                    block.disable_gradient_checkpointing()\n"
-                               "                accelerator.print('Anima T4 · 末尾两个 Block 保留激活')")
+                               f"                accelerator.print({message!r})")
     source = _insert(source, "            for step, batch in enumerate(skipped_dataloader or train_dataloader):",
                      before="            from studio_profile import StepTimer\n"
                             "            timer = StepTimer(accelerator, args.output_dir)")
@@ -49,14 +51,14 @@ def _anima_trainer(source, staged, keep_tail):
                          "                    timer.end(global_step, current_loss, accelerator.optimizer_step_was_skipped)")
 
 
-def anima_entry(stack, repo, entry, staged, profile, *, keep_tail):
+def anima_entry(stack, repo, entry, staged, profile, *, keep_tail=False, modal_tail_blocks=0):
     try:
         # Keep the wrapper at scripts/<dir>/ so its ROOT and backend checks are unchanged.
         root = Path(stack.enter_context(TemporaryDirectory(dir=repo / "scripts", prefix="studio-")))
         wrapper = _insert((repo / entry).read_text("utf8"), "    prefer_upstream_imports(upstream_path)",
                           after="    sys.path.insert(0, str(Path(__file__).resolve().parent))")
         trainer = (repo / "vendor/sd-scripts/train_network.py").read_text("utf8")
-        files = {Path(entry).name: wrapper, "train_network.py": _anima_trainer(trainer, staged, keep_tail),
+        files = {Path(entry).name: wrapper, "train_network.py": _anima_trainer(trainer, staged, keep_tail, modal_tail_blocks),
                  "studio_profile.py": profile}
         for name, source in files.items():
             compile(source, name, "exec")

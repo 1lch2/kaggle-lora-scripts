@@ -15,6 +15,7 @@ import training
 from cloud.config_files import render_files
 from cloud.checkpoint_publish import checkpoint_dataset, checkpoint_sha256
 from cloud.data_layout import repeat_prefix, training_choices
+from cloud.modal_train import anima_tail_blocks
 from requests import HTTPError
 
 
@@ -211,10 +212,13 @@ def preview(cfg):
     duration = f"{settings['max_train_steps']} 步" if "max_train_steps" in settings else f"{c['max_train_epochs']} 轮"
     gpu = c["modal"]["gpu"] + " × 1 · BF16" if modal else f"T4 × {c['num_gpus']}"
     sources = ["lora-models", "lora-inputs"] if modal else sorted({r for r, _ in _inputs(c).values() if r})
-    return dict(cfg=c, missing=missing, toml=train, dataset_toml=dataset, prompt=plan["prompt"],
-                internet=True if modal else _internet(c), stage=plan["stage"], sources=sources,
-                summary=f"{c['engine'].upper()} · {gpu} · {c['resolution']}×{c['height'] or c['resolution']} · "
-                        f"Rank {c['network_dim']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
+    result = dict(cfg=c, missing=missing, toml=train, dataset_toml=dataset, prompt=plan["prompt"],
+                  internet=True if modal else _internet(c), stage=plan["stage"], sources=sources,
+                  summary=f"{c['engine'].upper()} · {gpu} · {c['resolution']}×{c['height'] or c['resolution']} · "
+                          f"Rank {c['network_dim']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
+    if modal and c["engine"] == "anima":
+        result["anima_tail_blocks"] = anima_tail_blocks(c, plan)
+    return result
 
 
 def _check_sources(c):

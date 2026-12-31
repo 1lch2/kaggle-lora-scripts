@@ -87,6 +87,13 @@ class AnimaRuntimeTests(TestCase):
             self.assertEqual(anima_entry(stack, self.repo, self.entry, {"MODEL": "temp"}, self.profile,
                                          keep_tail=False), self.entry)
 
+    def test_modal_only_keeps_the_requested_trailing_blocks(self):
+        self.trainer.write_text(TRAINER.replace("range(4)", "range(28)"), encoding="utf8")
+        with ExitStack() as stack:
+            path = anima_entry(stack, self.repo, self.entry, {}, self.profile, modal_tail_blocks=14)
+            out = subprocess.check_output([sys.executable, path], cwd=self.repo, text=True)
+            self.assertEqual(json.loads(out.splitlines()[1]), [0] * 14 + [1] * 14)
+
     def test_preserve_full_checkpointing_outside_small_cached_t4_runs(self):
         settings = dict(gradient_checkpointing=True, train_batch_size=1, cache_latents=True,
                         cache_text_encoder_outputs=True)

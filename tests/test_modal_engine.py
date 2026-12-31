@@ -24,6 +24,32 @@ def config(engine="anima"):
 
 
 class ModalEngineChecks(TestCase):
+    def test_anima_activation_budget_in_preview(self):
+        c = config()
+        for gpu, batch, width, height, count in (
+            ("L40S", 4, 1024, 0, 14), ("L40S", 8, 1024, 0, 5),
+            ("L40S", 8, 1024, 768, 8), ("L40S", 8, 768, 0, 12),
+            ("A100-40GB", 4, 1024, 0, 11), ("A10", 4, 1024, 0, 4),
+            ("L4", 8, 1024, 0, 0), ("L4", 1, 512, 0, 14),
+        ):
+            with self.subTest(gpu=gpu, batch=batch, width=width, height=height):
+                c["modal"]["gpu"] = gpu
+                c.update(train_batch_size=batch, resolution=width, height=height)
+                preview = jobs.preview(c)
+                self.assertEqual(preview["anima_tail_blocks"], count)
+                self.assertNotIn("anima_tail_blocks", preview["toml"])
+        self.assertNotIn("anima_tail_blocks", jobs.preview(jobs.defaults()))
+        self.assertNotIn("anima_tail_blocks", jobs.preview(config("moss")))
+
+    def test_incompatible_settings_skip_activation_retention(self):
+        c = config()
+        c["modal"]["gpu"] = "L40S"
+        for settings in (dict(gradient_checkpointing=False), dict(cache_latents=False),
+                         dict(cache_text_encoder_outputs=False), dict(blocks_to_swap=2),
+                         dict(cpu_offload_checkpointing=True), dict(unsloth_offload_checkpointing=True)):
+            with self.subTest(settings=settings):
+                self.assertEqual(jobs.preview(c | dict(advanced=settings))["anima_tail_blocks"], 0)
+
     def test_preview_and_presets_keep_resources_but_drop_local_selection(self):
         for engine in ("anima", "moss"):
             c = config(engine)

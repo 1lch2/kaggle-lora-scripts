@@ -152,7 +152,42 @@ function modalEstimate(c) {
   return { hourly, total: hourly * c.timeout_minutes / 60 }
 }
 
+function animaActivationText(plan) {
+  if (plan.cfg.advanced.gradient_checkpointing === false) return '梯度检查点已关闭'
+  const count = plan.anima_tail_blocks
+  if (count == null) return '请重启本机 WebUI 后刷新'
+  if (!count) return '0/28 层 · 不额外保留'
+  const planned = `预计保留末尾 ${count}/28 层`
+  return runtime.pack?.anima_auto === false
+    ? `当前不额外保留。更新训练入口后${planned}` : planned
+}
+
+let activationPreview
+function previewAnimaActivations() {
+  const key = cfg.engine === 'anima' ? JSON.stringify(cfg) : ''
+  if (activationPreview?.key !== key) {
+    clearTimeout(activationPreview?.timer)
+    const request = activationPreview = { key, text: '计算中…' }
+    if (key) request.timer = setTimeout(async () => {
+      try {
+        request.plan = await api('preview', { cfg })
+      } catch {
+        request.text = '暂时无法估算'
+      }
+      if (activationPreview === request) render()
+    }, 180)
+  }
+  if (!key) return
+  $('#summary').insertAdjacentHTML('beforeend', '<dt>中间激活</dt><dd id="anima-activations"></dd>')
+  render()
+  function render() {
+    const { plan, text } = activationPreview
+    $('#anima-activations').textContent = plan ? animaActivationText(plan) : text
+  }
+}
+
 function modalSummary() {
+  previewAnimaActivations()
   const { hourly, total } = modalEstimate(cfg)
   $('#gpu-title').textContent = cfg.modal.gpu + ' × 1'
   const peak = fields.namedItem('gpu').selectedOptions[0]?.dataset.bf16
@@ -179,6 +214,7 @@ async function confirmModalTraining(plan, env) {
   const overage = total > q.remaining
   const details = {
     工作区: workspaceName(), 输出名称: c.output_name, 训练规格: plan.summary,
+    ...(c.engine === 'anima' ? { 中间激活: animaActivationText(plan) } : {}),
     运行镜像: env.pack.image, 主机: cpu + ' 核 · ' + memory_gib + ' GiB',
     训练集: (c.data_zip ? item.path + '（完整 ZIP） · ' + item.count + ' 张图片' : item.count + ' 对图文') + ' · ' + bytes(item.bytes),
     底模: c.pretrained_model_name_or_path, 文本编码器: c.qwen3, VAE: c.vae,

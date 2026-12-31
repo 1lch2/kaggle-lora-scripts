@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from cloud.modal_spec import APP, ENV, FUNCTIONS, IMAGES, VOLUMES
+from cloud.modal_spec import ANIMA_AUTO_TAG, APP, ENV, FUNCTIONS, IMAGES, VOLUMES
 
 
 @cache
@@ -102,9 +102,15 @@ def environment(engine):
         issues.append("缺少卷 " + "、".join(missing))
     if not deployed:
         issues.append("训练入口尚未部署")
-    return dict(ready=not issues, image=IMAGES[engine], models="lora-models" in volumes,
-                app=deployed, workspace=user, environment=ENV, detail="。".join(issues) or "镜像、训练入口和存储卷已就绪",
-                url=f"https://modal.com/apps/{user}/{ENV}")
+    result = dict(ready=not issues, image=IMAGES[engine], models="lora-models" in volumes,
+                  app=deployed, workspace=user, environment=ENV, detail="。".join(issues) or "镜像、训练入口和存储卷已就绪",
+                  url=f"https://modal.com/apps/{user}/{ENV}")
+    if deployed and engine == "anima":
+        tags = modal.App.lookup(APP, environment_name=ENV).get_tags()
+        result["anima_auto"] = tags.get(ANIMA_AUTO_TAG) == "auto"
+        if not result["anima_auto"] and not issues:
+            result["detail"] = "当前入口可训练。更新训练入口后，Anima 可自动选择保留激活的层数。"
+    return result
 
 
 def deploy(engine, expected_workspace):

@@ -651,6 +651,7 @@ async function showToml() {
   modal(
     '训练配置预览',
     `<div class="block"><p class="muted">云端按挂载位置解析路径。${p.cfg.engine === 'moss' ? 'MOSS 训练时会将以下参数转换成 KohakuMossTrainer 原生配置。' : ''}${p.stage ? '图文会暂存到可写临时目录。' : ''}可导入的本地预设请在「预设管理」中导出。</p>
+    ${provider === 'modal' && p.cfg.engine === 'anima' ? `<p>中间激活 · ${esc(animaActivationText(p))}。保留层数由训练入口自动应用，无需写入 TOML。</p>` : ''}
     <h3>train.toml</h3><pre class="log" tabindex="0" aria-label="训练配置">${esc(p.toml)}</pre><h3>dataset.toml</h3>
     <pre class="log" tabindex="0" aria-label="数据集配置">${esc(p.dataset_toml)}</pre>${p.prompt ? '<h3>sample-prompts.txt</h3><pre class="log" tabindex="0">' + esc(p.prompt) + '</pre>' : ''}</div>`,
     '',

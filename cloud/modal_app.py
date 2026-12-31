@@ -3,9 +3,9 @@ from pathlib import Path
 
 import modal
 
-from cloud.modal_spec import APP, ENV, IMAGES, VOLUMES
+from cloud.modal_spec import ANIMA_AUTO_TAG, APP, ENV, IMAGES, VOLUMES
 
-app = modal.App(APP, include_source=False)
+app = modal.App(APP, include_source=False, tags={ANIMA_AUTO_TAG: "auto"})
 models, inputs, outputs, checkpoints = (
     modal.Volume.from_name(name, environment_name=ENV) for name in VOLUMES
 )

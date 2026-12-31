@@ -3,6 +3,7 @@ import re
 
 ENV = "main"
 APP = "lora-studio"
+ANIMA_AUTO_TAG = "anima_tail_blocks"
 FUNCTIONS = {"anima": "train_anima", "moss": "train_moss"}
 IMAGES = {"anima": "lora-kohya:26863d6df9e7", "moss": "lora-moss:78416a26f947"}
 VOLUMES = ("lora-models", "lora-inputs", "lora-outputs", "lora-checkpoints")

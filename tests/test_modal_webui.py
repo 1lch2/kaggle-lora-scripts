@@ -4,6 +4,7 @@ import subprocess
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
@@ -38,6 +39,21 @@ class ModalWebTests(TestCase):
             self.assertEqual(result["modal"]["username"], "m")
         self.assertEqual(self.post("preview", cfg=jobs.defaults()).status_code, 400)
         self.assertEqual(self.post("preview", cfg=self.cfg).status_code, 200)
+
+    def test_older_anima_entry_stays_available_without_auto_retention(self):
+        self.enterContext(patch.object(modal_runtime, "workspace", return_value="studio"))
+        self.enterContext(patch.object(modal_runtime, "image_names", return_value=set(modal_runtime.IMAGES.values())))
+        volumes = self.enterContext(patch("modal.Volume"))
+        volumes.objects.list.return_value = [SimpleNamespace(name=n) for n in modal_runtime.VOLUMES]
+        function = self.enterContext(patch("modal.Function"))
+        lookup = self.enterContext(patch("modal.App.lookup"))
+        lookup.return_value.get_tags.return_value = {}
+        old = self.client.get("/api/environment?provider=modal", base_url=webui.URL).json
+        self.assertTrue(old["ready"])
+        self.assertFalse(old["anima_auto"])
+        lookup.return_value.get_tags.return_value = {modal_runtime.ANIMA_AUTO_TAG: "auto"}
+        self.assertTrue(modal_runtime.environment("anima")["anima_auto"])
+        function.from_name.return_value.remote.assert_not_called()
 
     def test_browser_login_and_reauthorization(self):
         run = self.enterContext(patch("webui.subprocess.run"))
