@@ -80,6 +80,7 @@ let defaultCfg,
   page,
   cfg,
   imageCount = 0,
+  imageSizes,
   zipStats,
   toastTimer
 const titles = { train: '训练配置', data: '训练集', model: '模型库', datasets: 'Dataset 管理', jobs: '任务记录', tensorboard: 'TensorBoard', performance: '性能监控', env: '运行环境' }
@@ -225,6 +226,7 @@ function applyConfig(data, count = 0) {
   const defaults = data?.engine === 'moss' ? { ...defaultCfg, ...mossDefaults } : defaultCfg
   cfg = { ...defaults, ...migrateConfig(data), advanced: { ...data?.advanced } }
   imageCount = cfg.data_zip ? 0 : count
+  imageSizes = null
   zipStats = null
   engineDrafts = {}
   renderConfig()
@@ -277,6 +279,7 @@ async function recount() {
     const item = choices.find(i => i.path === dir && !!i.groups === !!cfg.data_groups.length && !!i.archive === cfg.data_zip)
     if (provider === 'modal' && !item) throw Error('本地选择已失效')
     imageCount = item?.count || 0
+    imageSizes = item?.image_sizes
     zipStats = item?.zip_stats
     if (item?.groups) cfg.data_groups = item.groups
     renderSlots()
@@ -298,6 +301,7 @@ function setAsset(key, ref, path, item = {}) {
   cfg[slotPaths[key]] = path
   if (key === 'data') {
     imageCount = item.count || 0
+    imageSizes = item.image_sizes
     zipStats = item.zip_stats
     cfg.data_groups = item.groups || []
     cfg.data_zip = !!item.archive
@@ -344,7 +348,7 @@ function renderSlots() {
   const info = $('#data-layout')
   info.hidden = !grouped && !cfg.data_zip
   if (cfg.data_zip && provider === 'modal') {
-    if (!zipStats) info.textContent = '正在读取本机 ZIP 文件清单…'
+    if (!zipStats) info.textContent = '正在读取本机 ZIP 图片尺寸和重复次数…'
     else if (!zipStats.fixed_samples) info.textContent = `共 ${imageCount} 张图片，均按表单重复次数计算。`
     else if (!zipStats.default_count) info.textContent = `共 ${imageCount} 张图片，均按目录前缀重复。`
     else info.textContent = `共 ${imageCount} 张图片。带前缀目录每轮提供 ${zipStats.fixed_samples} 个样本，另有 ${zipStats.default_count} 张按表单重复次数计算。`
@@ -374,14 +378,27 @@ function trainingEstimate(samples = weightedSamples()) {
   const batch = cfg.train_batch_size * cards * accumulation
   const fixed = cfg.engine === 'moss' ? p.max_train_steps
     : p.ui_custom_params?.match(/^\s*["']?max_train_steps["']?\s*=\s*\+?([\d_]+)/m)?.[1].replaceAll('_', '')
-  const perEpoch = Math.ceil(samples * (p.reg_data_dir ? 2 : 1) / batch)
-  return { cards, accumulation, batch, fixed, perEpoch }
+  const base = { cards, accumulation, batch, fixed }
+  if (provider === 'modal' && cfg.engine === 'moss') {
+    // MOSS count batching drops incomplete batches and accumulates across epochs.
+    const batches = Math.floor(samples / cfg.train_batch_size)
+    return { ...base, batches, perEpoch: batches / accumulation }
+  }
+  if (provider === 'modal' && p.enable_bucket && imageSizes?.length) {
+    const buckets = animaBuckets(imageSizes, cfg, p)
+    let batches = 0
+    if (buckets) {
+      for (const count of buckets.values()) batches += Math.ceil(count / cfg.train_batch_size)
+    }
+    return { ...base, buckets, batches, perEpoch: Math.ceil(batches / accumulation) }
+  }
+  return { ...base, perEpoch: Math.ceil(samples * (p.reg_data_dir ? 2 : 1) / batch) }
 }
 function openEpochCalculator() {
   const p = parameterValues
   const moss = cfg.engine === 'moss'
   const samples = weightedSamples()
-  const { cards, accumulation, batch, fixed, perEpoch } = trainingEstimate()
+  const { cards, accumulation, batch, fixed, perEpoch, buckets, batches } = trainingEstimate()
   if (!cfg.data_ref) return toast('请先选择训练集。')
   if (!moss && fixed) return toast('自定义 TOML 中的 max_train_steps 会覆盖轮数，请先移除该参数。')
   for (const key of ['dataset_repeats', 'train_batch_size', 'gradient_accumulation_steps']) {
@@ -389,6 +406,8 @@ function openEpochCalculator() {
   }
   const manualZip = cfg.data_zip && provider === 'kaggle'
   if (!manualZip && !samples) return toast('尚未读到图片数量，请重新选择训练集。')
+  if (buckets === null) return toast('请检查目标分辨率、图片尺寸和分桶设置。')
+  if (moss && batches === 0) return toast('每轮样本不足一个完整批次，请减小单卡批量或增加重复次数。')
 
   const limit = Number(fields.namedItem('max_train_epochs').max)
   const interval = moss && perEpoch && p.save_every_n_steps
@@ -396,6 +415,10 @@ function openEpochCalculator() {
   const target = moss ? Number(fixed) : perEpoch * cfg.max_train_epochs
   const source = zipStats ? `ZIP · ${imageCount} 张，按目录重复后`
     : cfg.data_groups.length ? `${cfg.data_groups.length} 个目录合计` : `${imageCount} 张 × ${cfg.dataset_repeats} 次`
+  const method = provider === 'kaggle' ? '分桶后实际步数可能有差异。'
+    : moss ? 'MOSS 跨尺寸组批，舍弃不足一批的样本，梯度累加可跨轮。'
+      : buckets ? '各桶独立组批，不足一批也计入，再按梯度累加步数折算。'
+        : p.enable_bucket ? '未读取到完整图片尺寸，按总样本数估算。' : '已关闭分桶。'
   modal(
     '训练轮数计算器',
     `<form id="epoch-plan" class="block">
@@ -405,6 +428,7 @@ function openEpochCalculator() {
         ${pairs({
           训练卡数: provider === 'modal' ? cfg.modal.gpu + ' × 1' : fields.namedItem('num_gpus').selectedOptions[0].textContent,
           有效批量: `每卡 ${cfg.train_batch_size} × ${cards} 卡${accumulation > 1 ? ' × 梯度累加 ' + accumulation : ''} = ${batch}`,
+          ...(batches ? { 每轮批次: buckets ? `${buckets.size} 个桶 · ${batches} 批` : `${batches} 批` } : {}),
         })}
         <dt>每轮预计步数</dt><dd id="epoch-steps"></dd>
       </dl>
@@ -413,7 +437,7 @@ function openEpochCalculator() {
         <label>每隔几轮保存<input id="epoch-interval" type="number" min="1" max="${limit}" required value="${Number(interval)}"></label>
       </div>
       <div id="epoch-result" role="status" class="notice"></div>
-      <p class="muted">按保存间隔的整数倍取最接近目标的轮数，最多 ${limit} 轮。分桶后实际步数可能有差异。${p.reg_data_dir ? '已按正则化数据等量估算。' : ''}${!moss && p.save_every_n_steps ? `保留原有的每 ${esc(p.save_every_n_steps)} 步保存设置。` : ''}</p>
+      <p class="muted">按保存间隔的整数倍取最接近目标的轮数，最多 ${limit} 轮。${method}${p.reg_data_dir ? '已按正则化数据等量估算。' : ''}${!moss && p.save_every_n_steps ? `保留原有的每 ${esc(p.save_every_n_steps)} 步保存设置。` : ''}</p>
     </form>`,
     cancel + '<button class="primary" form="epoch-plan" id="apply-epochs">填入训练配置</button>',
   )
@@ -423,16 +447,19 @@ function openEpochCalculator() {
     const steps = manual ? trainingEstimate(manual.valueAsNumber).perEpoch : perEpoch
     $('#epoch-steps').textContent = steps > 0 ? steps.toLocaleString() + ' 步' : '—'
     apply.disabled = true
-    if (!plan.matches(':valid') || !Number.isSafeInteger(goal.valueAsNumber) || !Number.isSafeInteger(steps * limit)) {
+    if (!plan.matches(':valid') || !Number.isSafeInteger(goal.valueAsNumber) || !Number.isSafeInteger(Math.ceil(steps * limit))) {
       result.textContent = `请填写正整数，保存间隔为 1–${limit} 轮。`
       return
     }
     const n = every.valueAsNumber
-    const unit = n * steps
-    // Equal distances favor the shorter run.
-    const count = Math.min(Math.floor(limit / n), Math.max(1, Math.ceil(goal.valueAsNumber / unit - 0.5)))
+    const stepsFor = epochs => moss && batches ? Math.ceil(epochs * batches / accumulation) : epochs * steps
+    // Compare the nearest two save boundaries. Equal distances favor the shorter run.
+    const next = Math.min(Math.floor(limit / n), Math.max(1, Math.ceil(goal.valueAsNumber / (n * steps))))
+    const distance = count => Math.abs(stepsFor(count * n) - goal.valueAsNumber)
+    const count = next > 1 && distance(next - 1) <= distance(next) ? next - 1 : next
     const epochs = count * n
-    const total = epochs * steps
+    const total = stepsFor(epochs)
+    const unit = stepsFor(n)
     const diff = total - goal.valueAsNumber
     const delta = diff ? `比目标${diff > 0 ? '多' : '少'} ${Math.abs(diff).toLocaleString()} 步` : '与目标一致'
     result.innerHTML = `<strong>${epochs} 轮 · 约 ${total.toLocaleString()} 步</strong>
@@ -468,18 +495,25 @@ function openEpochCalculator() {
 function summary() {
   const p = parameterValues
   const moss = cfg.engine === 'moss'
-  const { cards, batch, fixed, perEpoch } = trainingEstimate()
+  const { cards, batch, fixed, perEpoch, buckets, batches } = trainingEstimate()
   const steps = fixed != null ? Number(fixed) : perEpoch * cfg.max_train_epochs
   const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
   $('#summary').innerHTML = pairs({
     训练方式: moss ? 'MOSS-Image · LoRA' : (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
     训练图片: cfg.data_zip && provider === 'kaggle' ? 'ZIP · 云端统计' : imageCount ? imageCount + ' 张' : cfg.data_ref ? '待核对' : '未选择',
-    ...(zipStats ? { 每轮样本: weightedSamples().toLocaleString(), 每轮预计步数: perEpoch > 0 && Number.isFinite(perEpoch) ? perEpoch.toLocaleString() : '—' } : {}),
+    ...(provider === 'modal' && imageCount ? { 每轮样本: weightedSamples().toLocaleString(),
+      ...(buckets ? { 每轮分桶: `${buckets.size} 个桶 · ${batches} 批` } : {}),
+      每轮预计步数: perEpoch > 0 && Number.isFinite(perEpoch) ? perEpoch.toLocaleString() : '—' } : {}),
     有效批量: batch || '—',
     预计总步数: steps && Number.isFinite(steps) ? (fixed ? '' : '≈ ') + steps.toLocaleString() : '—',
     保存间隔: save.join(' / ') || '训练结束时',
   })
   const hints = []
+  if (provider === 'modal' && imageCount) {
+    if (moss && batches === 0) hints.push('样本不足一个完整批次，请减小单卡批量或增加重复次数。')
+    if (buckets === null) hints.push('请检查目标分辨率、图片尺寸和分桶设置。')
+    else if (!moss && p.enable_bucket && !imageSizes?.length) hints.push('未读取到完整图片尺寸，步数按总样本数估算。')
+  }
   if (cfg.optimizer_type.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
   if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
   if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')

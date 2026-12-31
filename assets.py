@@ -110,7 +110,7 @@ def _local_files(root):
 
 
 def scan_local(path, kind):
-    """Treat a selected ZIP as a single opaque file. Only the Notebook opens it."""
+    """Scan ZIPs as a single file. Modal reads image headers after selection."""
     root = Path(path.strip().strip('"'))
     if (kind not in {"data", "model"} or not root.is_absolute() or root == root.parent
             or root.drive.startswith("\\") or ":" in str(root)[len(root.drive):]

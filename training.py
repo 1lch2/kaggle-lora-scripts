@@ -111,6 +111,8 @@ for engine, groups in SCHEMAS.items():
                 field["managed"] = True
             if k in DEFAULTS:
                 field["defaultValue"] = DEFAULTS[k]
+            if k == "gradient_accumulation_steps":
+                field["label"] += "（1 为关闭）"
             if k == "no_half_vae" and engine == "sdxl":
                 field["defaultValue"] = True
             if k in PATHS:

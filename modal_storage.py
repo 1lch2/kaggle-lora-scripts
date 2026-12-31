@@ -1,10 +1,13 @@
 """Move reviewed local selections to the current Modal workspace."""
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 import secrets
 import zipfile
 
+from PIL import Image, WebPImagePlugin
+
 import assets
-from cloud.data_layout import zip_entries, image_folders, repeat_prefix
+from cloud.data_layout import IMAGE_TYPES, zip_entries, image_folders, repeat_prefix
 from cloud.modal_spec import JOB_ID
 from modal_runtime import ENV, workspace
 
@@ -39,6 +42,36 @@ def _selected(token, paths):
     return {key: scan[key] for key in dict.fromkeys(paths)}
 
 
+def _image_sizes(paths, archive=None):
+    """Group dimensions by fixed samples and images using the form repeat count."""
+    sizes = {}
+    for path in paths:
+        photo = PurePosixPath(path)
+        if photo.suffix.lower() not in IMAGE_TYPES:
+            continue
+        repeats = repeat_prefix(photo.parent.name) if archive else None
+        try:
+            with archive.open(path) if archive else path.open("rb") as stream:
+                # Pillow 13 opens the entire WebP payload by default. Its canvas fits in 30 bytes.
+                header = stream.read(30)
+                if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+                    size = WebPImagePlugin._get_size(header)
+                    if not size or min(size) < 1:
+                        return []
+                else:
+                    with Image.open(stream, formats=("JPEG", "PNG", "BMP")) as image:
+                        size = image.size
+        except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError):
+            # Never base an epoch on just the readable subset of an archive.
+            return []
+        counts = sizes.setdefault(size, [0, 0])
+        if repeats is None:
+            counts[1] += 1
+        else:
+            counts[0] += repeats
+    return [[w, h, fixed, default] for (w, h), (fixed, default) in sizes.items()]
+
+
 def _info(items, *, caption_extension=None, prefer_json=False):
     if not items:
         raise ValueError("训练集为空")
@@ -51,14 +84,23 @@ def _info(items, *, caption_extension=None, prefer_json=False):
             if file:
                 file.check()
                 size += file.size
-    if not archive:
-        return dict(path=".", count=len(items), archive=False, bytes=size)
+    # Check file snapshots above on every request, even when reusing local dimensions.
+    return _selection_info(tuple(items), archive, size, caption_extension, prefer_json)
 
-    # Read the central directory only. The UI can change repeats without reopening the file.
+
+@lru_cache(maxsize=16)
+def _selection_info(items, archive, size, caption_extension, prefer_json):
+    preview = caption_extension is None
+    if not archive:
+        sizes = _image_sizes(item.file.path for item in items) if preview else []
+        return dict(path=".", count=len(items), archive=False, bytes=size, image_sizes=sizes)
+
     item = items[0]
     try:
         with zipfile.ZipFile(item.file.path) as z:
-            folders = image_folders(zip_entries(z), caption_extension or ".txt", prefer_json)
+            files = zip_entries(z)
+            folders = image_folders(files, caption_extension or ".txt", prefer_json)
+            sizes = _image_sizes(files, z) if preview else []
     except zipfile.BadZipFile:
         raise ValueError("训练集 ZIP 损坏") from None
     if not folders:
@@ -72,7 +114,7 @@ def _info(items, *, caption_extension=None, prefer_json=False):
             default_count += folder["count"]
         else:
             fixed_samples += folder["count"] * repeats
-    return dict(path=item.name, count=sum(d["count"] for d in folders), archive=True, bytes=size,
+    return dict(path=item.name, count=sum(d["count"] for d in folders), archive=True, bytes=size, image_sizes=sizes,
                 zip_stats=dict(fixed_samples=fixed_samples, default_count=default_count))
 
 

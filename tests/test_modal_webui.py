@@ -1,5 +1,6 @@
 """Exercise local Modal boundaries without using cloud credentials or GPUs."""
 import json
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -57,6 +58,7 @@ class ModalWebTests(TestCase):
         files = [dict(path=self.cfg[k], bytes=1) for k in ("pretrained_model_name_or_path", "qwen3", "vae")]
         with patch.object(modal_storage, "volume") as vol, patch.object(modal_storage, "models", return_value=files):
             selection = self.post("select-input", token=scan["token"], paths=["selected.png"]).json
+            self.assertEqual(selection["image_sizes"], [[4, 4, 0, 1]])
             self.cfg["data_ref"] = selection["ref"]
             vol.assert_not_called()
             self.assertEqual(modal_storage.stage(self.cfg, JOB), 1)
@@ -75,25 +77,42 @@ class ModalWebTests(TestCase):
         with ZipFile(path, "w") as archive:
             for stem in ("a", "images/3_high/b", "images/3_high/c", "images/other/d",
                          "images/1_low/e", ".ignored/f", "__MACOSX/g"):
-                archive.writestr(stem + ".png", b"image")
+                image = BytesIO()
+                Image.new("RGB", (12, 8) if stem.endswith(("/c", "/d")) else (8, 12)).save(image, "WEBP")
+                archive.writestr(stem + ".webp", image.getvalue())
                 archive.writestr(stem + ".txt", "caption")
         scan = self.post("scan", path=str(path), kind="data").json
-        with patch.object(ZipFile, "open", side_effect=AssertionError("ZIP member read")), \
-                patch.object(modal_storage, "volume") as vol:
+        with patch.object(modal_storage, "volume") as vol:
             choice = self.post("select-input", token=scan["token"], paths=[path.name]).json
             ref = choice.pop("ref")
             self.assertEqual(choice["count"], 5)
             self.assertEqual(choice["zip_stats"], dict(fixed_samples=7, default_count=2))
-            res = self.client.get("/api/training-inputs", query_string=dict(provider="modal", ref=ref),
-                                  base_url=webui.URL)
+            self.assertCountEqual(choice["image_sizes"], [[8, 12, 4, 1], [12, 8, 3, 1]])
+            with patch.object(ZipFile, "open", side_effect=AssertionError("reread ZIP images")):
+                res = self.client.get("/api/training-inputs", query_string=dict(provider="modal", ref=ref),
+                                      base_url=webui.URL)
             self.assertEqual(res.json["choices"], [choice])
             vol.assert_not_called()
         self.cfg.update(data_ref=ref, data_zip=True, train_data_dir=path.name)
         models = [dict(path=self.cfg[k], bytes=1) for k in ("pretrained_model_name_or_path", "qwen3", "vae")]
-        with patch.object(modal_storage, "volume") as vol, patch.object(modal_storage, "models", return_value=models):
+        with patch.object(modal_storage, "volume") as vol, patch.object(modal_storage, "models", return_value=models), \
+                patch.object(ZipFile, "open", side_effect=AssertionError("reread ZIP images")):
             self.assertEqual(modal_storage.stage(self.cfg, JOB), 5)
             batch = vol.return_value.batch_upload.return_value.__enter__.return_value
             batch.put_file.assert_called_once_with(path, f"/{JOB}/{path.name}")
+
+    def test_unreadable_size_keeps_zip_count_without_partial_dimensions(self):
+        self.enterContext(patch.object(assets, "_scans", {}))
+        path = Path(self.enterContext(TemporaryDirectory())).resolve() / "train.zip"
+        with ZipFile(path, "w") as archive:
+            image = BytesIO()
+            Image.new("RGB", (8, 12)).save(image, "JPEG")
+            archive.writestr("a.jpg", image.getvalue())
+            archive.writestr("2_high/b.png", b"image")
+        scan = assets.scan_local(str(path), "data")
+        choice = modal_storage.select_input(scan["token"], [path.name])
+        self.assertEqual(choice["zip_stats"], dict(fixed_samples=2, default_count=1))
+        self.assertEqual(choice["image_sizes"], [])
 
     def test_worker_cleanup_and_checkpoint_survive_training_error(self):
         for failed in (False, True):
