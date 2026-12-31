@@ -1,12 +1,22 @@
-# LoRA Studio · 用 Kaggle 训练 LoRA
+# LoRA Studio · 用 Kaggle 或 Modal 训练 LoRA
 
-在本机浏览器里准备训练集、选择模型，交给 Kaggle 的私有 Notebook 训练。Anima 和 SDXL 使用 [LoRA Scripts Next / Kohya](https://github.com/wochenlong/lora-scripts-next/tree/26863d6df9e72b37f3abef2b21d619f9bb8a61ed)，MOSS-Image 实验版使用 [KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer/tree/78416a26f947ea075feb1c4d48db5f069d515c02)。本机不用安装 CUDA、PyTorch 或 Node，也不用复制别人的 Notebook。模型和图片需自备。
+在本机浏览器里准备训练集、选择模型，交给 Kaggle 的私有 Notebook 或 Modal 工作区训练。Anima 和 SDXL 使用 [LoRA Scripts Next / Kohya](https://github.com/wochenlong/lora-scripts-next/tree/26863d6df9e72b37f3abef2b21d619f9bb8a61ed)，MOSS-Image 实验版使用 [KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer/tree/78416a26f947ea075feb1c4d48db5f069d515c02)。本机不用安装 CUDA、PyTorch 或 Node。模型和图片需自备。
+
+Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，双击 **start_webui.bat**。打开[本机工作台](http://127.0.0.1:28176)，首次未登录时按引导在浏览器授权对应 CLI。点击左下角头像切换已登录的平台。草稿和任务按平台、账号分开保存。跨平台载入预设后请重新核对权重、训练集、精度和运行计划。切换平台或关闭工作台不会中止云端训练。
+
+## 使用 Modal
+
+1. 在 [Modal](https://modal.com/) 完成信用卡验证并设置消费限制。工作台按 Starter 每月 30 美元和本月已抵扣额度估算剩余金额。提交前会按所选 GPU、CPU、主机内存和时限估价。实际费用、账单延迟和消费上限以 [Modal 账单](https://modal.com/settings/usage) 为准。
+2. 在「运行环境」检查当前工作区的 `main` 环境。首次部署需要已有两个命名镜像 `lora-kohya:26863d6df9e7` 和 `lora-moss:78416a26f947`。点击「部署训练入口」或「更新训练入口」会准备存储卷、部署私有应用 `lora-studio` 并通过 CPU 检查两个训练环境。部署不申请 GPU。
+3. 在「模型库」核对 `lora-models` 中的底模、文本编码器和 VAE，训练时只读挂载。选择本机图文对或普通 ZIP。确认提交后才会把选中的图文对或完整 ZIP 上传到 `lora-inputs`。重启工作台后需重新选择训练集。
+4. Anima、MOSS-Image 使用单卡 BF16 混合精度，可选 L4、A10、L40S、A100 40GB。默认 L40S、2 核、32 GiB 主机内存、120 分钟。Anima 默认每轮保存，MOSS 默认每 10 步保存，保留最近 3 份。MOSS 保存间隔设为 0 时仅导出最终 LoRA。
+5. 在「任务记录」查看日志、停止训练或下载「输出和检查点」。任务使用单次调用容器，结束后自动释放。正常退出会清理本次临时训练集，强制终止后由工作台同步任务时补清理。最终权重与日志放在 `lora-outputs`，中途权重和训练状态持久保存在 `lora-checkpoints`。容器中断后不会自动续训。**删除任务也会删除该任务的云端输出与检查点**，需要保留的文件请先下载。
 
 ## 第一次连接 Kaggle
 
 1. 在浏览器登录 [Kaggle](https://www.kaggle.com/)，到 [Settings](https://www.kaggle.com/settings) 按页面要求完成账号验证。如果 GPU 或 Internet 不可用，先检查手机验证和账号权限。可在 [Code](https://www.kaggle.com/code) 新建 Notebook 查看加速器选项，无需启动会话或保存版本。
 2. Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，重新打开终端确认 `uv --version` 可用。下载并解压[仓库 ZIP](https://github.com/1lch2/kaggle-lora-scripts/archive/refs/heads/main.zip)，或用 Git 克隆。
-3. 双击 **start_webui.bat**。脚本用 uv 准备 Python 3.13 和项目内的 `.venv`，安装依赖并检查 Kaggle 账号。首次使用按终端提示在浏览器里核对账号并授权 Kaggle CLI，等待终端显示 `Connected to Kaggle as ...`。已登录会复用当前凭据。无需把密钥写入项目。
+3. 双击 **start_webui.bat**。脚本用 uv 准备 Python 3.13 和项目内的 `.venv` 并安装依赖。选择「连接 Kaggle」，在浏览器里核对账号并授权 Kaggle CLI。已登录会复用当前凭据。无需把密钥写入项目。
 4. 打开 [本地工作台](http://127.0.0.1:28176)，在「运行环境」核对用户名和剩余 GPU 配额。**私有环境 Dataset 显示未构建也可以开始**，新配置默认在线安装。管理端仅供本机使用，请勿暴露到公网。
 
 只想连接账号可以运行 `.\setup-kaggle.cmd`，仅检查已有登录用 `.\setup-kaggle.cmd --check`。账号不对时先关闭旧 WebUI，在浏览器切换账号，再运行 `.\kaggle.cmd auth login --force` 并重新检查。若仍是旧账号，检查是否设置了优先级更高的 API Token 或旧版 kaggle.json。参见 [Kaggle CLI 登录说明](https://github.com/Kaggle/kaggle-cli/blob/main/skills/references/auth.md)。
@@ -19,29 +29,26 @@
 ```sh
 uv venv --python 3.13 .venv
 uv pip install -r requirements-cli.txt
-.venv/bin/python setup_kaggle.py
 .venv/bin/python webui.py --open
 ```
 
 </details>
 
-## 跑第一份训练
+## 跑第一份 Kaggle 训练
 
-1. **训练集**　准备同名图片与 UTF-8 标签，例如 `001.png` 和 `001.txt`。选择 ZIP 后核对文件名和大小，确认后原包上传到新的私有 Dataset，包内所有文件都会上传。普通 ZIP 的密码框留空。训练配置中选择该 ZIP，Notebook 会解压、检查图文配对，按 `1_low/`、`3_high/` 等目录前缀设置每轮重复次数。需要预览缩略图、标签并勾选部分图片时，请选择文件夹。
+1. **训练集**　准备同名图片与 UTF-8 标签，例如 `001.png` 和 `001.txt`。选择 ZIP 后核对文件名和大小，确认后原包上传到新的私有 Dataset，包内所有文件都会上传。训练配置中选择该 ZIP，Notebook 会解压、检查图文配对，按 `1_low/`、`3_high/` 等目录前缀设置每轮重复次数。需要预览缩略图、标签并勾选部分图片时，请选择文件夹。
 2. **模型库**　上传自己的 `.safetensors` 文件或目录。Anima 需要底模、VAE、Qwen3，SDXL 可先选底模。上传前核对素材授权和隐私，原图可能包含元数据。等待 Kaggle 处理完成后刷新。已有资源可跳过上传，直接在「训练配置」粘贴有权访问的 Dataset 链接或 `owner/slug` 并选文件。Kaggle Models 不能直接挂载。
 3. **训练配置**　选引擎、训练集和权重，填写输出名，检查预计步数、卡数和时限。Anima 和 SDXL 默认申请 T4 双卡，也可改为单卡。MOSS 使用一张 T4。在线安装需要联网。常用时可去「运行环境 → 用 CPU 构建」，等自己的私有环境 Dataset 就绪再切换。SDXL 仍需联网获取分词器。
 4. **提交训练**　确认挂载资源、联网状态和 GPU 时限后提交。工作台会在当前账号创建独立私有 Notebook。上传和提交期间保持工作台运行。提交成功后可关闭本机，云端会继续消耗配额。**提前停止请从「任务记录」打开对应 Kaggle Notebook，取消正在运行的版本并确认状态。**
 5. **查看结果**　在「任务记录」看日志，在「TensorBoard」看曲线。点击「查看 Output」，勾选权重、配置、样图等文件并下载。每次保存到项目 `output/` 下的独立目录，保留子目录结构，Kaggle 提供的 Notebook 日志会一并保存。
 
-## 加密训练集 ZIP（实验）
+## 提交前估算训练轮数
 
-仅支持已有的传统 ZipCrypto 加密 ZIP，密码按 UTF-8 读取。工作台不会替原包加密，不支持 AES。请使用专用密码，先用非敏感样本确认 Kaggle 保留了原始 ZIP。
+在「训练配置」中选择训练集，设置单卡 Batch Size、卡数和梯度累积步数，点击「轮数计算器」。填写期望总步数和保存间隔后，可将估算结果填回配置。MOSS 按步数回填。
 
-1. 在「训练集」选择 ZIP，填写解压密码。上传前会在内存中试读一个较小的加密文件，密码错误时停止上传。上传成功后按当前 Kaggle 账号、Dataset 标识和 ZIP 路径保存到本机系统凭据库。密码不随 Dataset 上传。
-2. 在「训练配置」选择该 ZIP，查看密码状态。换电脑、替换文件或使用已有 Dataset 时，可在这里设置或修改密码。留空保存会清除本机密码。远程文件的密码只在 Notebook 运行时校验。
-3. 核对提交弹窗。**自动解压会将密码写入云端私有 Notebook 源码，能查看该版本的人可以读取密码。** 清除本机密码不会修改已提交的版本。浏览器草稿、预设和本机保存的任务文件不含密码。
-
-Notebook 在临时目录中解压训练图文，训练结束或训练代码报错时清理该目录及其中的图文副本。强制中断可能跳过清理。云端训练需要读取明文，不能保证平台不会扫描图片。不希望交给 Kaggle 的内容请在本地打包前移除。
+- Modal 在本机读取 ZIP 文件清单，无需解压或上传。带 `3_high` 这类前缀的图片目录按前缀重复，根目录和无前缀目录使用表单中的重复次数。
+- Kaggle 已有 Dataset 的普通图片目录自动计数。远程 ZIP 需要手动填写每轮样本数，按各目录图片数乘以各自重复次数再求和。
+- 每轮步数按每轮样本数除以有效批量向上取整。有效批量为单卡 Batch Size × 卡数 × 梯度累积步数。实际步数可能受分桶影响。
 
 ## 在单张 T4 上训练 MOSS-Image
 

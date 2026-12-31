@@ -35,7 +35,9 @@ async function refreshEnvironment(build = false) {
   }
   env.loading = true
   try {
-    env.pack = await api(env.endpoint, build ? { confirm: 'CPU' } : undefined)
+    env.pack = await api(env.endpoint, build
+      ? provider === 'modal' ? { confirm: 'CPU', engine: cfg.engine, workspace: account } : { confirm: 'CPU' }
+      : undefined)
     env.error = null
   } catch (e) {
     if (build) throw e
@@ -61,6 +63,7 @@ function renderEnv() {
   const facts = moss
     ? { 训练后端: 'KohakuMossTrainer', 运行时: 'Python 3.12 · CUDA 12.6', 依赖版本: 'PyTorch 2.13.0 · torchvision 0.28.0' }
     : { 训练后端: 'Kohya / sd-scripts', 运行时: 'Python 3.10 · CUDA 12.8', 依赖版本: 'PyTorch 2.7.0 · xFormers 0.0.30' }
+  if (provider === 'modal') return renderModalEnvironment({ 训练后端: facts.训练后端 })
   const state = pack?.state
   $('#env').innerHTML = `<div class="stack"><div class="resource-grid">
     <article class="env-facts">
@@ -101,7 +104,7 @@ function renderRecent() {
   if (job) $('#latest-log').onclick = () => viewLog(job)
   if ($('#latest-metrics')) $('#latest-metrics').onclick = () => showMetrics(job)
 }
-const jobVersion = (job) => job.engine === 'check' ? '最新版本' : 'v' + esc(job.version)
+const jobVersion = (job) => job.provider === 'modal' ? 'Modal' : job.engine === 'check' ? '最新版本' : 'v' + esc(job.version)
 function jobDuration(job) {
   if (job.engine !== 'moss') return esc(job.cfg.max_train_epochs ?? job.cfg.epochs) + ' 轮'
   const steps = job.cfg.advanced?.max_train_steps ?? schemas.moss.flatMap(g => g.fields).find(f => f.key === 'max_train_steps').defaultValue
@@ -112,7 +115,8 @@ function confirmDeleteJob(job) {
   modal(
     local ? '删除本地任务记录？' : '删除训练任务？',
     `<div class="block"><div class="task-name"><strong>${esc(job.name)}</strong><p class="muted">${esc(job.ref)}</p></div>
-      ${local ? '<p>该任务提交被拒，只会移除本机的任务记录。</p>' :
+      ${local ? '<p>该任务提交被拒，只会移除本机的任务记录。</p>' : job.provider === 'modal' ?
+        '<p>将永久删除此任务在 lora-outputs 中的输出、日志、lora-checkpoints 中的检查点目录和本地任务记录。模型卷和已下载文件会保留。请先下载需要的结果。</p>' :
         `<p>将删除整个 Kaggle Notebook，包括所有版本和云端 Output，并移除本地任务记录。此操作无法撤销，请先下载需要的文件。</p>
         <p class="muted">已下载的文件和独立的 Dataset（含中途权重）都会保留。</p>`}
     </div>`,
@@ -127,7 +131,7 @@ function confirmDeleteJob(job) {
       if (loadingHistory) removedDuringRefresh.add(job.ref)
       historyItems = historyItems.filter(item => item.ref !== job.ref)
       if (confirm.isConnected) dialog.close()
-      toast(local ? '已移除本地任务记录' : '已删除 Notebook 和任务记录')
+      toast(local ? '已移除本地任务记录' : job.provider === 'modal' ? '已删除任务及云端输出、检查点' : '已删除 Notebook 和任务记录')
       renderRecent()
       if (isMetricsPage()) syncMetricJobs()
     } catch (err) {
@@ -138,6 +142,22 @@ function confirmDeleteJob(job) {
       if (page === 'jobs') renderJobs()
     }
   }, '正在删除…')
+}
+function confirmCancelJob(job) {
+  confirmAction('停止 Modal 训练？',
+    `<div class="block"><strong class="task-name">${esc(job.name)}</strong>
+      <p>将取消此次调用并释放 GPU。已持久保存的权重和检查点会保留，尚未保存的进度会丢失。</p></div>`,
+    '确认停止', async () => {
+      await api('jobs/cancel', { ref: job.ref, confirm: true })
+      dialog.close()
+      toast('已申请停止，请刷新任务确认最终状态。')
+      await refreshJobs({force: true})
+    })
+}
+function jobHardware(job) {
+  if (job.provider !== 'modal') return 'Kaggle · T4 × ' + esc(job.cfg.num_gpus || 1)
+  return esc(job.cfg.modal.gpu) + ' × 1 · BF16' +
+    (Number.isFinite(job.estimated_cost) ? ' · 按时限预计 ' + money(job.estimated_cost) : '')
 }
 function renderJobs() {
   $('#header-tools').innerHTML = btn('refresh-jobs', '刷新任务', 'refresh')
@@ -152,14 +172,15 @@ function renderJobs() {
           (job, i) => `<article>
       <div class="panel-title"><h2 class="task-name">${esc(job.name)}</h2>${tag(job.state)}</div>
       <p class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}${job.created ? ' · ' + dateText(job.created) : ''}</p>
-      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · T4 × ${esc(job.cfg.num_gpus || 1)} · ${job.cfg.data_zip ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${jobDuration(job)} · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
+      ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · ${jobHardware(job)} · ${job.cfg.data_zip || job.archive ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${jobDuration(job)} · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
       ${job.detail ? `<p class="notice section-gap">${esc(job.detail)}</p>` : ''}
       <div class="section-gap actions">${btn('log' + i, '查看日志', 'code')}
         ${job.rejected ? '' : btn('metrics' + i, '训练曲线', 'chart')}
         ${(job.checkpoint_ref || job.engine === 'check') && !job.rejected ? btn('checkpoints' + i, '中途权重', 'download') : ''}
-        ${job.engine !== 'check' && ['RUNNING', 'CANCEL_REQUESTED', 'COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state) && !job.rejected ? btn('download' + i, '查看 Output', 'download') : ''}
+        ${job.engine !== 'check' && ['RUNNING', 'CANCEL_REQUESTED', 'COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state) && !job.rejected ? btn('download' + i, job.provider === 'modal' ? '输出和检查点' : '查看 Output', 'download') : ''}
         ${job.cfg ? btn('clone' + i, '复用配置', 'sliders') : ''}
-        ${job.rejected ? '' : outLink(job.url, ongoing(job.state) ? '前往 Kaggle 管理' : '打开 Notebook')}
+        ${job.rejected ? '' : outLink(job.url, job.provider === 'modal' ? '在 Modal 打开' : ongoing(job.state) ? '前往 Kaggle 管理' : '打开 Notebook')}
+        ${job.provider === 'modal' && job.call_id && ['QUEUED', 'RUNNING'].includes(job.state) ? btn('stop' + i, '停止训练', 'close', 'danger') : ''}
         ${job.engine === 'check' ? '' : btn('delete-job-' + i, job.rejected ? '删除记录' : '删除任务', 'trash', 'danger')}
       </div>
     </article>`,
@@ -173,6 +194,7 @@ function renderJobs() {
     if ($('#checkpoints' + i)) $('#checkpoints' + i).onclick = () =>
       job.engine === 'check' ? pickCheckpointRun(job) : viewCheckpoints(job)
     if ($('#download' + i)) $('#download' + i).onclick = () => viewOutputs(job)
+    if ($('#stop' + i)) $('#stop' + i).onclick = () => confirmCancelJob(job)
     const remove = $('#delete-job-' + i)
     if (remove) {
       remove.disabled = deletingJobs.has(job.ref) || (!job.rejected && !['COMPLETE', 'ERROR', 'CANCEL_ACKNOWLEDGED'].includes(job.state))
@@ -181,7 +203,10 @@ function renderJobs() {
     }
     if (job.cfg)
       $('#clone' + i).onclick = () => {
-        applyConfig({num_gpus: 1, ...job.cfg}, job.count)
+        if (job.provider === 'modal') {
+          applyConfig({...job.cfg, data_ref: '', data_zip: false, data_groups: [], train_data_dir: '.'})
+          toast('已复用训练配置，请重新选择本机训练集。')
+        } else applyConfig({num_gpus: 1, ...job.cfg}, job.count)
         cacheDraft()
         location.hash = 'train'
         recount()
@@ -287,11 +312,12 @@ function viewCheckpoints(job) {
   refresh.click()
 }
 function viewOutputs(job) {
+  const onModal = job.provider === 'modal'
   modal(
-    '任务 Output',
+    onModal ? '任务输出和检查点' : '任务 Output',
     `<div class="block"><div class="row"><strong class="task-name">${esc(job.name)} · ${jobVersion(job)}</strong>
       <span id="output-state">${tag(job.state)}</span></div>
-      <div id="output-list" class="block">正在读取 Kaggle Output…</div></div>`,
+      <div id="output-list" class="block">正在读取任务文件…</div></div>`,
     btn('refresh-output', '刷新清单', 'refresh') + btn('save-output', '下载选中项', 'download', 'primary'),
     true,
   )
@@ -324,18 +350,18 @@ function viewOutputs(job) {
     files = result.files
     if (!files.length && !result.has_log) {
       list.innerHTML = `<p class="notice">${running
-        ? 'Kaggle 暂未提供可下载的文件。已保存的权重可能要等任务结束后才可见。此窗口每 30 秒自动刷新。'
+        ? onModal ? '暂无已保存的文件。此窗口每 30 秒自动刷新。' : 'Kaggle 暂未提供可下载的文件。已保存的权重可能要等任务结束后才可见。此窗口每 30 秒自动刷新。'
         : '该版本暂无可下载的权重、配置、样图或日志。'}</p>`
       if (running) timer = setTimeout(() => { if (active()) refresh.click() }, 30000)
       return
     }
-    list.innerHTML = `${running ? '<p class="notice">仅列出 Kaggle 当前提供的文件，任务结束后请刷新查看最终结果。</p>' : ''}
+    list.innerHTML = `${running ? '<p class="notice">仅列出当前可用文件，任务结束后请刷新查看最终结果。</p>' : ''}
       ${files.length ? `<div class="row"><label class="check"><input id="output-all" type="checkbox">全选</label>
         <span class="muted" id="output-count"></span></div>
         <div class="choices">${files.map((name, i) =>
           `<label class="check"><input type="checkbox" value="${i}" ${!previous || previous.has(name) ? 'checked' : ''}>${esc(name)}</label>`,
-        ).join('')}</div>` : '<p>当前只有 Notebook 日志。</p>'}
-      <p class="muted">保存到项目 output/ 下的新目录。Kaggle 提供的 Notebook 日志会一并保存。</p>`
+        ).join('')}</div>` : '<p>当前只有运行日志。</p>'}
+      <p class="muted">保存到项目 output/ 下的新目录。${onModal ? 'checkpoints/ 中的文件来自独立检查点卷。' : 'Kaggle 提供的 Notebook 日志会一并保存。'}</p>`
     save.textContent = files.length ? '下载选中项' : '下载日志'
     save.disabled = false
     if (!files.length) return
@@ -423,7 +449,7 @@ function viewLog(job) {
   modal(
     '任务日志',
     `<div class="block"><div class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}</div>
-    <pre class="log" tabindex="0" aria-label="Kaggle 日志" id="log-view">正在读取日志…</pre></div>`,
+    <pre class="log" tabindex="0" aria-label="运行日志" id="log-view">正在读取日志…</pre></div>`,
     btn('update-log', '刷新日志', 'refresh') + outLink(job.url),
     true,
   )

@@ -30,13 +30,22 @@ ALIASES = dict(rank="network_dim", alpha="network_alpha", epochs="max_train_epoc
                model="pretrained_model_name_or_path", image_dir="train_data_dir", repeats="dataset_repeats")
 
 
-def defaults():
-    return dict(engine="anima", model_ref="", pretrained_model_name_or_path="", vae_ref="", vae="",
+MODAL_GPUS = ("L4", "A10", "L40S", "A100-40GB")
+
+
+def defaults(provider="kaggle"):
+    cfg = dict(engine="anima", model_ref="", pretrained_model_name_or_path="", vae_ref="", vae="",
                 qwen3_ref="", qwen3="", data_ref="", train_data_dir=".", output_name="my_lora",
                 resolution=768, dataset_repeats=1, max_train_epochs=5, network_dim=16, network_alpha=16,
                 learning_rate=1e-4, train_batch_size=1, optimizer_type="AdamW", lr_scheduler="constant", seed=42,
                 use_pack=False, timeout_minutes=120, num_gpus=2, height=0, internet=False, advanced={},
                 data_groups=[], data_zip=False, checkpoint_sync=True)
+    if provider == "modal":
+        cfg.update(provider="modal", modal=dict(gpu="L40S", cpu=2, memory_gib=32),
+                   num_gpus=1, checkpoint_sync=False)
+    elif provider != "kaggle":
+        raise ValueError("不支持的算力提供商")
+    return cfg
 
 
 def migrate_config(cfg):
@@ -51,9 +60,34 @@ def migrate_config(cfg):
     return result
 
 
+def _check_modal(c):
+    resources = c["modal"]
+    if (not isinstance(resources, dict) or resources.keys() != {"gpu", "cpu", "memory_gib"}
+            or resources["gpu"] not in MODAL_GPUS):
+        raise ValueError("请检查 Modal GPU、CPU 和内存设置")
+    for k, lo, hi in (("cpu", 1, 8), ("memory_gib", 8, 128)):
+        if type(resources[k]) is not int or not lo <= resources[k] <= hi:
+            raise ValueError(f"Modal {k} 需要 {lo}–{hi} 的整数")
+    if c["use_pack"] or c["internet"] or c["checkpoint_sync"]:
+        raise ValueError("Modal 使用训练镜像和独立检查点卷，请清除 Kaggle 运行选项")
+    for k in ("model_ref", "qwen3_ref", "vae_ref"):
+        if c[k] and c[k] != "lora-models":
+            raise ValueError("Modal 模型请从 lora-models 选择")
+    if c["qwen3"] and not c["qwen3"].lower().endswith(".safetensors"):
+        raise ValueError("请选择 .safetensors 文本编码器")
+    if c["data_ref"] and not re.fullmatch(r"local/[\w-]+", c["data_ref"], re.ASCII):
+        raise ValueError("请重新选择本机训练集")
+    if c["data_groups"] or "/" in c["train_data_dir"] or (not c["data_zip"] and c["train_data_dir"] != "."):
+        raise ValueError("Modal 请选择本机训练文件夹或 ZIP")
+
+
 def normalize(cfg):
     cfg = migrate_config(cfg)
-    base = defaults()
+    provider = cfg.get("provider", "kaggle")
+    modal = provider == "modal"
+    base = defaults(provider)
+    if not modal:
+        cfg.pop("provider", None)
     if cfg.get("engine") == "moss":
         base.update(training.MOSS_DEFAULTS)
     if cfg.keys() - base.keys():
@@ -64,7 +98,7 @@ def normalize(cfg):
             if not isinstance(c[key], str) or any(not ch.isprintable() for ch in c[key]):
                 raise ValueError(f"{key} 需要可打印文本")
             c[key] = c[key].strip()
-    if c["engine"] not in training.SCHEMAS:
+    if c["engine"] not in training.schemas_for(provider):
         raise ValueError("不支持的训练引擎")
     if any(type(c[k]) is not bool for k in ("use_pack", "internet", "checkpoint_sync")):
         raise ValueError("环境来源和网络选项必须是布尔值")
@@ -72,7 +106,8 @@ def normalize(cfg):
         raise ValueError("输出名限 1–64 个字母、数字、汉字、短横线或下划线")
     bounds = {"resolution": (256, 2048), "dataset_repeats": (1, 1000), "max_train_epochs": (1, 1000),
               "network_dim": (1, 512), "network_alpha": (1, 512), "train_batch_size": (1, 32),
-              "num_gpus": (1, 2), "height": (0, 2048), "timeout_minutes": (1, 720), "seed": (0, 2**32 - 1)}
+              "num_gpus": (1, 1 if modal else 2), "height": (0, 2048),
+              "timeout_minutes": (1, 1440 if modal else 720), "seed": (0, 2**32 - 1)}
     for key, (lo, hi) in bounds.items():
         if type(c[key]) is not int or not lo <= c[key] <= hi:
             raise ValueError(f"{key} 需要 {lo}–{hi} 的整数")
@@ -81,14 +116,17 @@ def normalize(cfg):
     if type(c["learning_rate"]) not in (float, int) or not 0 < c["learning_rate"] <= 1:
         raise ValueError("学习率须大于 0 且不超过 1")
     c["learning_rate"] = float(c["learning_rate"])
-    for key in ("model_ref", "vae_ref", "qwen3_ref", "data_ref"):
-        if c[key] and not re.fullmatch(r"[\w-]+/[\w-]+", c[key], re.ASCII):
-            raise ValueError(f"{key} 应为 owner/slug")
     c["train_data_dir"] = c["train_data_dir"] or "."
     if type(c["data_zip"]) is not bool or not isinstance(c["data_groups"], list):
         raise ValueError("训练目录配置无效")
     if c["data_zip"] and (not c["train_data_dir"].lower().endswith(".zip") or c["data_groups"]):
         raise ValueError("请重新选择 ZIP 文件")
+    if modal:
+        _check_modal(c)
+    else:
+        for key in ("model_ref", "vae_ref", "qwen3_ref", "data_ref"):
+            if c[key] and not re.fullmatch(r"[\w-]+/[\w-]+", c[key], re.ASCII):
+                raise ValueError(f"{key} 应为 owner/slug")
     seen = set()
     for g in c["data_groups"]:
         if (not isinstance(g, dict) or set(g) != {"name", "count", "repeats"}
@@ -145,21 +183,30 @@ def _internet(c):
 def preview(cfg):
     c = normalize(cfg)
     plan = _plan(c)
+    modal = c.get("provider") == "modal"
     missing = []
     paths = {}
     for key, (ref, path) in _inputs(c).items():
         if not ref or not path:
             missing.append({"IMAGE_DIR": "训练集", "MODEL": "底模", "VAE": "VAE",
                             "QWEN3": "Qwen3.5" if c["engine"] == "moss" else "Qwen3"}[key])
-        paths[key] = str(PurePosixPath("/kaggle/input/datasets", ref, path)) if ref and path else "<待选择>"
-    train, dataset = render_files(plan, paths, f"/kaggle/working/{plan['output']}/<本次任务>")
+            paths[key] = "<待选择>"
+        elif modal:
+            paths[key] = "/tmp/images" if key == "IMAGE_DIR" else "/models/" + path
+        else:
+            paths[key] = str(PurePosixPath("/kaggle/input/datasets", ref, path))
+    folder = (f"/checkpoints/<本次任务>/{plan['output']}/{c['output_name']}" if modal
+              else f"/kaggle/working/{plan['output']}/<本次任务>")
+    train, dataset = render_files(plan, paths, folder)
     if c["data_zip"]:
         dataset = dataset.partition("[[datasets.subsets]]")[0] + "\n# ZIP 在云端解压后，按各图片目录生成 subsets 并读取目录重复次数。"
     settings = plan["settings"]
     duration = f"{settings['max_train_steps']} 步" if "max_train_steps" in settings else f"{c['max_train_epochs']} 轮"
+    gpu = c["modal"]["gpu"] + " × 1 · BF16" if modal else f"T4 × {c['num_gpus']}"
+    sources = ["lora-models", "lora-inputs"] if modal else sorted({r for r, _ in _inputs(c).values() if r})
     return dict(cfg=c, missing=missing, toml=train, dataset_toml=dataset, prompt=plan["prompt"],
-                internet=_internet(c), stage=plan["stage"], sources=sorted({r for r, _ in _inputs(c).values() if r}),
-                summary=f"{c['engine'].upper()} · T4 × {c['num_gpus']} · {c['resolution']}×{c['height'] or c['resolution']} · "
+                internet=True if modal else _internet(c), stage=plan["stage"], sources=sources,
+                summary=f"{c['engine'].upper()} · {gpu} · {c['resolution']}×{c['height'] or c['resolution']} · "
                         f"Rank {c['network_dim']} · {duration} · 最长 {c['timeout_minutes']} 分钟")
 
 
@@ -385,36 +432,7 @@ def status(ref):
     return job
 
 
-def _push_with_zip_password(api, nb, meta, timeout, password):
-    """Mirror kernels_push for a private training run, without its file round trip."""
-    from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
-
-    # Keep credentials out of saved Notebook files, STUDIO_CONFIG and tracebacks
-    # from the input inspection cell. The remote Notebook source contains them.
-    remote = dict(nb, cells=list(nb.cells))
-    inspect = next(i for i, cell in enumerate(nb.cells) if cell.id == "inspect")
-    remote["cells"].insert(inspect, nbformat.v4.new_code_cell(
-        f"def get_zip_password():\n    return {ascii(password)}", id="zip-password"))
-    request = ApiSaveKernelRequest()
-    request.slug = meta["id"]
-    request.new_title = meta["title"]
-    request.text = json.dumps(remote)
-    request.language = meta["language"]
-    request.kernel_type = meta["kernel_type"]
-    request.is_private = True
-    request.enable_gpu = True
-    request.enable_tpu = False
-    request.enable_internet = meta["enable_internet"]
-    request.dataset_data_sources = meta["dataset_sources"]
-    request.kernel_data_sources = meta["kernel_sources"]
-    request.model_data_sources = meta["model_sources"]
-    request.session_timeout_seconds = timeout
-    request.machine_shape = "NvidiaTeslaT4"
-    with api.build_kaggle_client() as client:
-        return client.kernels.kernels_api_client.save_kernel(request)
-
-
-def submit(cfg, *, zip_password=""):
+def submit(cfg):
     from kaggle import api
     plan = preview(cfg)
     if plan["missing"]:
@@ -451,10 +469,7 @@ def submit(cfg, *, zip_password=""):
         # Record before the network call, so a dropped response cannot silently start a duplicate job.
         _save(job)
         try:
-            if zip_password and c["data_zip"]:
-                result = _push_with_zip_password(api, nb, meta, timeout, zip_password)
-            else:
-                result = api.kernels_push(str(folder), timeout=str(timeout), acc="NvidiaTeslaT4")
+            result = api.kernels_push(str(folder), timeout=str(timeout), acc="NvidiaTeslaT4")
         except Exception as exc:
             if (isinstance(exc, HTTPError) and exc.response is not None
                     and exc.response.status_code in (400, 401, 403, 404, 422, 429)):
@@ -465,10 +480,9 @@ def submit(cfg, *, zip_password=""):
         if not result:
             raise RuntimeError(f"Kaggle 响应为空，请先核对 {ref} 的任务状态")
         if result.error:
-            detail = "Kaggle 拒绝提交含 ZIP 密码的任务，请核对资源和配置" if zip_password else result.error
-            job.update(state="ERROR", rejected=True, detail=detail)
+            job.update(state="ERROR", rejected=True, detail=result.error)
             _save(job)
-            raise ValueError(detail)
+            raise ValueError(result.error)
         job.update(state="QUEUED", detail="", version=result.version_number or 1)
         if result.invalid_dataset_sources or result.invalid_kernel_sources:
             job.update(detail="Kaggle 报告挂载源无效，请立即查看 Notebook 日志")

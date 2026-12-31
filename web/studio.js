@@ -42,8 +42,8 @@ const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${p
 $$('[data-icon]').forEach((el) => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)))
 const btn = (id, text, symbol = '', cls = '') =>
   `<button type="button" id="${id}" class="${cls}">${symbol ? icon(symbol) : ''}${text}</button>`
-const outLink = (url, text = '在 Kaggle 打开') =>
-  /^https:\/\/www\.kaggle\.com\//.test(url)
+const outLink = (url, text = provider === 'modal' ? '在 Modal 打开' : '在 Kaggle 打开') =>
+  /^https:\/\/(?:www\.kaggle\.com|modal\.com)\//.test(url)
     ? `<a class="button" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${text} ${icon('external')}</a>`
     : ''
 const pairs = (obj) =>
@@ -80,6 +80,7 @@ let defaultCfg,
   page,
   cfg,
   imageCount = 0,
+  zipStats,
   toastTimer
 const titles = { train: '训练配置', data: '训练集', model: '模型库', datasets: 'Dataset 管理', jobs: '任务记录', tensorboard: 'TensorBoard', performance: '性能监控', env: '运行环境' }
 const isMetricsPage = () => page === 'tensorboard' || page === 'performance'
@@ -87,8 +88,10 @@ const slots = { data: '训练集', model: '底模', vae: 'VAE', qwen3: 'Qwen3 �
 const slotPaths = { data: 'train_data_dir', model: 'pretrained_model_name_or_path', vae: 'vae', qwen3: 'qwen3' }
 const slotRef = (key) => cfg[key + '_ref'] || (['vae', 'qwen3'].includes(key) ? cfg.model_ref : '')
 async function api(route, data, signal) {
+  const query = provider && route !== 'accounts' && route !== 'login'
+    ? (route.includes('?') ? '&' : '?') + 'provider=' + provider : ''
   const res = await fetch(
-    '/api/' + route,
+    '/api/' + route + query,
     data === undefined
       ? { signal }
       : {
@@ -178,13 +181,16 @@ function drawSurface() {
 }
 function updateQuota(q) {
   quota = q
-  const left = Math.max(0, q.total - q.used - q.reserved)
-  $('#remaining').innerHTML = `<b>${(left / 3600).toFixed(2)}</b> / ${q.total / 3600} h 剩余`
+  const left = provider === 'modal' ? q.remaining : Math.max(0, q.total - q.used - q.reserved)
+  $('#remaining').innerHTML = provider === 'modal'
+    ? `<b>${money(left)}</b> / ${money(q.total)}`
+    : `<b>${(left / 3600).toFixed(2)}</b> / ${q.total / 3600} h 剩余`
   $('#meter').value = q.total ? left / q.total : 0
-  $('#reset').textContent = q.refresh ? dateText(q.refresh) + ' 重置' : ''
-  $('#connection').textContent = 'Kaggle 已连接'
+  $('#reset').textContent = provider === 'modal' ? '预估剩余额度 · 按月重置' : q.refresh ? dateText(q.refresh) + ' 重置' : ''
+  $('#connection').textContent = providerNames[provider] + ' 已连接'
   $('#connection').className = 'small connected'
   $('#username').textContent = q.username
+  if (provider === 'modal') summary()
   if (page === 'env') renderEnv()
 }
 async function refreshQuota() {
@@ -197,6 +203,8 @@ async function refreshQuota() {
     $('#reset').textContent = e.message
     quota = null
     $('#meter').value = 0
+    if (provider === 'modal') summary()
+    if (page === 'env') renderEnv()
   }
 }
 $('#refresh-quota').onclick = () => refreshQuota()
@@ -216,7 +224,8 @@ function migrateConfig(data) {
 function applyConfig(data, count = 0) {
   const defaults = data?.engine === 'moss' ? { ...defaultCfg, ...mossDefaults } : defaultCfg
   cfg = { ...defaults, ...migrateConfig(data), advanced: { ...data?.advanced } }
-  imageCount = count
+  imageCount = cfg.data_zip ? 0 : count
+  zipStats = null
   engineDrafts = {}
   renderConfig()
   summary()
@@ -225,6 +234,9 @@ function renderConfig() {
   syncEnvironment()
   $('#parameter-query').value = ''
   drawParameters()
+  if (provider === 'modal') {
+    for (const [key, value] of Object.entries(cfg.modal)) fields.namedItem(key).value = value
+  }
   for (const [key, v] of Object.entries(cfg)) {
     const field = fields.namedItem(key)
     if (!field) continue
@@ -234,6 +246,13 @@ function renderConfig() {
   renderSlots()
 }
 function takeConfig() {
+  if (provider === 'modal') {
+    cfg.modal = {
+      gpu: fields.namedItem('gpu').value,
+      cpu: Number(fields.namedItem('cpu').value),
+      memory_gib: Number(fields.namedItem('memory_gib').value),
+    }
+  }
   for (const [key, v] of Object.entries(defaultCfg)) {
     const field = fields.namedItem(key)
     if (field?.type === 'checkbox') {
@@ -256,12 +275,19 @@ async function recount() {
     const {choices} = await trainingInputs(ref)
     if (current !== cfg || ref !== cfg.data_ref || dir !== cfg.train_data_dir) return
     const item = choices.find(i => i.path === dir && !!i.groups === !!cfg.data_groups.length && !!i.archive === cfg.data_zip)
+    if (provider === 'modal' && !item) throw Error('本地选择已失效')
     imageCount = item?.count || 0
+    zipStats = item?.zip_stats
     if (item?.groups) cfg.data_groups = item.groups
     renderSlots()
     summary()
   } catch {
     if (current === cfg && ref === cfg.data_ref && dir === cfg.train_data_dir) {
+      if (provider === 'modal') {
+        setAsset('data', '', '.')
+        toast('本地训练集已失效，请重新选择。')
+        return
+      }
       imageCount = 0
       summary()
     }
@@ -272,6 +298,7 @@ function setAsset(key, ref, path, item = {}) {
   cfg[slotPaths[key]] = path
   if (key === 'data') {
     imageCount = item.count || 0
+    zipStats = item.zip_stats
     cfg.data_groups = item.groups || []
     cfg.data_zip = !!item.archive
   }
@@ -299,7 +326,9 @@ function renderSlots() {
     el.classList.toggle('span', ['data', 'model'].includes(key) || (key === 'vae' && sdxl))
     const ref = slotRef(key),
       path = cfg[slotPaths[key]]
-    const title = ref && path ? ref + (path === '.' ? '' : '/' + path) : ''
+    const title = provider === 'modal' && key === 'data' && ref
+      ? cfg.data_zip ? path + ' · 本机 ZIP' : '本机选择 · ' + imageCount + ' 对图文'
+      : ref && path ? ref + (path === '.' ? '' : '/' + path) : ''
     el.innerHTML = `<div class="slot-label"><span class="label" id="label-${key}">${label}${key === 'vae' && sdxl ? '（可选）' : ''}</span>
       ${key === 'data' ? btn('epoch-calculator', '轮数计算器', 'calculator', 'bare') : ''}
       ${title ? '<button type="button" class="bare clear-slot">清除</button>' : ''}</div>
@@ -309,17 +338,19 @@ function renderSlots() {
     if (title) $('.clear-slot', el).onclick = () => setAsset(key, '', key === 'data' ? '.' : '')
   }
   $('#epoch-calculator').onclick = openEpochCalculator
-  const grouped = cfg.data_groups.length > 0
+  const grouped = cfg.data_groups.length > 0 || zipStats?.default_count === 0
   fields.namedItem('dataset_repeats').disabled = grouped
   $('#repeat-label').textContent = grouped ? '重复次数 · 按目录' : cfg.data_zip ? '重复次数 · 无前缀时' : '重复次数 · Repeats'
   const info = $('#data-layout')
   info.hidden = !grouped && !cfg.data_zip
-  if (cfg.data_zip) {
-    info.innerHTML = `<div class="row">云端解压 ZIP，按目录读取重复次数和标签。
-      ${btn('edit-zip-password', '正在检查密码…', 'lock', 'bare link')}</div>`
-    showZipPassword(info, cfg.data_ref, cfg.train_data_dir)
-  }
-  else if (grouped) {
+  if (cfg.data_zip && provider === 'modal') {
+    if (!zipStats) info.textContent = '正在读取本机 ZIP 文件清单…'
+    else if (!zipStats.fixed_samples) info.textContent = `共 ${imageCount} 张图片，均按表单重复次数计算。`
+    else if (!zipStats.default_count) info.textContent = `共 ${imageCount} 张图片，均按目录前缀重复。`
+    else info.textContent = `共 ${imageCount} 张图片。带前缀目录每轮提供 ${zipStats.fixed_samples} 个样本，另有 ${zipStats.default_count} 张按表单重复次数计算。`
+  } else if (cfg.data_zip) {
+    info.textContent = '云端会解压 ZIP，读取各图片目录的重复次数和标签。实际张数和步数在训练日志中显示。'
+  } else if (grouped) {
     info.innerHTML = `<div class="row"><strong>${cfg.data_groups.length} 个训练目录 · 每轮 ${weightedSamples()} 个样本</strong>
       <button type="button" class="bare link" id="choose-folder">改选单个目录</button></div>
       <dl>${cfg.data_groups.map(g => `<dt>${esc(g.name)}</dt><dd>${g.count} 张 × ${g.repeats} = ${g.count * g.repeats}</dd>`).join('')}</dl>`
@@ -331,13 +362,14 @@ function renderSlots() {
   }
 }
 function weightedSamples() {
+  if (zipStats) return zipStats.fixed_samples + zipStats.default_count * cfg.dataset_repeats
   return cfg.data_groups.length
     ? cfg.data_groups.reduce((total, g) => total + g.count * g.repeats, 0)
     : imageCount * cfg.dataset_repeats
 }
 function trainingEstimate(samples = weightedSamples()) {
   const p = parameterValues
-  const cards = Number(fields.namedItem('num_gpus').value)
+  const cards = provider === 'modal' ? 1 : Number(fields.namedItem('num_gpus').value)
   const accumulation = p.gradient_accumulation_steps || 1
   const batch = cfg.train_batch_size * cards * accumulation
   const fixed = cfg.engine === 'moss' ? p.max_train_steps
@@ -355,27 +387,29 @@ function openEpochCalculator() {
   for (const key of ['dataset_repeats', 'train_batch_size', 'gradient_accumulation_steps']) {
     if (!fields.namedItem(key).reportValidity()) return
   }
-  if (!cfg.data_zip && !samples) return toast('尚未读到图片数量，请重新选择训练集。')
+  const manualZip = cfg.data_zip && provider === 'kaggle'
+  if (!manualZip && !samples) return toast('尚未读到图片数量，请重新选择训练集。')
 
   const limit = Number(fields.namedItem('max_train_epochs').max)
   const interval = moss && perEpoch && p.save_every_n_steps
     ? Math.max(1, Math.round(p.save_every_n_steps / perEpoch)) : p.save_every_n_epochs || 1
   const target = moss ? Number(fixed) : perEpoch * cfg.max_train_epochs
-  const source = cfg.data_groups.length ? `${cfg.data_groups.length} 个目录合计` : `${imageCount} 张 × ${cfg.dataset_repeats} 次`
+  const source = zipStats ? `ZIP · ${imageCount} 张，按目录重复后`
+    : cfg.data_groups.length ? `${cfg.data_groups.length} 个目录合计` : `${imageCount} 张 × ${cfg.dataset_repeats} 次`
   modal(
     '训练轮数计算器',
     `<form id="epoch-plan" class="block">
-      ${cfg.data_zip ? '<label>ZIP 每轮样本数（含重复次数）<input id="epoch-samples" type="number" min="1" required placeholder="仅用于估算，按各目录张数 × 重复次数求和" autofocus></label>' : ''}
+      ${manualZip ? '<label>ZIP 每轮样本数（含重复次数）<input id="epoch-samples" type="number" min="1" required placeholder="仅用于估算，按各目录张数 × 重复次数求和" autofocus></label>' : ''}
       <dl>
-        ${cfg.data_zip ? '' : pairs({ 每轮样本: source + ' = ' + samples.toLocaleString() })}
+        ${manualZip ? '' : pairs({ 每轮样本: source + ' = ' + samples.toLocaleString() })}
         ${pairs({
-          训练卡数: fields.namedItem('num_gpus').selectedOptions[0].textContent,
+          训练卡数: provider === 'modal' ? cfg.modal.gpu + ' × 1' : fields.namedItem('num_gpus').selectedOptions[0].textContent,
           有效批量: `每卡 ${cfg.train_batch_size} × ${cards} 卡${accumulation > 1 ? ' × 梯度累加 ' + accumulation : ''} = ${batch}`,
         })}
         <dt>每轮预计步数</dt><dd id="epoch-steps"></dd>
       </dl>
       <div class="fields">
-        <label>期望总步数<input id="epoch-target" type="number" min="1" required value="${target || ''}" ${cfg.data_zip ? '' : 'autofocus'}></label>
+        <label>期望总步数<input id="epoch-target" type="number" min="1" required value="${target || ''}" ${manualZip ? '' : 'autofocus'}></label>
         <label>每隔几轮保存<input id="epoch-interval" type="number" min="1" max="${limit}" required value="${Number(interval)}"></label>
       </div>
       <div id="epoch-result" role="status" class="notice"></div>
@@ -439,11 +473,29 @@ function summary() {
   const save = [p.save_every_n_epochs && '每 ' + p.save_every_n_epochs + ' 轮', p.save_every_n_steps && '每 ' + p.save_every_n_steps + ' 步'].filter(Boolean)
   $('#summary').innerHTML = pairs({
     训练方式: moss ? 'MOSS-Image · LoRA' : (cfg.engine === 'anima' ? 'Anima' : 'SDXL') + ' · ' + (p.lora_type || p.network_module || '').replace('networks.', ''),
-    训练图片: cfg.data_zip ? 'ZIP · 云端统计' : imageCount ? imageCount + ' 张' : cfg.data_ref ? '待核对' : '未选择',
+    训练图片: cfg.data_zip && provider === 'kaggle' ? 'ZIP · 云端统计' : imageCount ? imageCount + ' 张' : cfg.data_ref ? '待核对' : '未选择',
+    ...(zipStats ? { 每轮样本: weightedSamples().toLocaleString(), 每轮预计步数: perEpoch > 0 && Number.isFinite(perEpoch) ? perEpoch.toLocaleString() : '—' } : {}),
     有效批量: batch || '—',
     预计总步数: steps && Number.isFinite(steps) ? (fixed ? '' : '≈ ') + steps.toLocaleString() : '—',
     保存间隔: save.join(' / ') || '训练结束时',
   })
+  const hints = []
+  if (cfg.optimizer_type.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
+  if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
+  if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
+  if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
+  if (moss) {
+    const precision = provider === 'modal'
+      ? '使用 BF16 底模和 Qwen3.5 文本编码器，VAE 使用 FP32。关闭 FP16 残差缩放'
+      : '缓存 Qwen3.5 INT8 文本嵌入和潜变量，启用 FP16 在线修正'
+    hints.push(`KohakuMossTrainer 按原图比例分桶，目标面积为 ${cfg.resolution} × ${cfg.resolution}，小图不放大。${precision}，仅训练 DiT LoRA。单卡批量为 1，使用 ${cfg.optimizer_type}。每步指标见 TensorBoard。`)
+  } else {
+    if (provider === 'modal') hints.push('单卡 BF16 混合精度训练。LoRA 保存精度可在「更多训练参数」中单独调整。')
+    if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
+  }
+  $('#training-tips').hidden = !hints.length
+  $('#training-tips').textContent = hints.join(' ')
+  if (provider === 'modal') return modalSummary()
   $('#gpu-title').textContent = 'Tesla T4 × ' + cards
   $('#hardware').textContent = cards === 2 ? 'Kaggle · Accelerate 双卡训练' : 'Kaggle · 单卡训练'
   const {pack, error: packError} = runtime
@@ -461,15 +513,6 @@ function summary() {
   net.disabled = cfg.checkpoint_sync || !cfg.use_pack || cfg.engine === 'sdxl'
   net.checked = net.disabled || cfg.internet
   $('#network-hint').textContent = cfg.checkpoint_sync ? '同步中途权重需要联网' : !cfg.use_pack ? '在线安装需要联网' : cfg.engine === 'sdxl' ? '联网获取 SDXL 分词器' : cfg.internet ? '允许云端任务访问网络' : '从私有 Dataset 离线运行'
-  const hints = []
-  if (cfg.optimizer_type.startsWith('DAdapt')) hints.push('DAdapt 会按上游规则把三项学习率设置为 1。')
-  if (cfg.optimizer_type === 'EmoSens') hints.push('EmoSens 建议将学习率调整到 1。')
-  if (p.unet_lr || p.text_encoder_lr) hints.push('已设置分组学习率，优先于总学习率。')
-  if (p.cache_latents_to_disk || p.cache_text_encoder_outputs_to_disk || p.prefer_json_caption) hints.push('训练前会复制图片和标签到可写临时目录。')
-  if (moss) hints.push(`KohakuMossTrainer 按原图比例分桶，目标面积为 ${cfg.resolution} × ${cfg.resolution}，小图不放大。缓存 Qwen3.5 INT8 文本嵌入和潜变量，启用 FP16 在线修正，仅训练 DiT LoRA。单卡批量为 1，使用 ${cfg.optimizer_type}。每步指标见 TensorBoard。`)
-  else if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
-  $('#training-tips').hidden = !hints.length
-  $('#training-tips').textContent = hints.join(' ')
   $('#hint').textContent =
     cfg.use_pack && !pack?.ready ? '环境 Dataset 尚未就绪，请在运行环境页检查状态' : '确认提交后才会使用 GPU 配额'
 }
@@ -524,6 +567,7 @@ form.onsubmit = async (e) => {
         return
       }
       const {pack} = env
+      if (provider === 'modal') return confirmModalTraining(plan, env)
       if (plan.cfg.use_pack && !pack?.ready) throw Error('请刷新运行环境状态或切换到在线安装')
       const q = await api('quota')
       if (env !== runtime) return
@@ -537,12 +581,11 @@ form.onsubmit = async (e) => {
       confirmAction(
         '确认启动 T4 × ' + c.num_gpus + ' 训练',
         `<div class="block"><p class="notice">将在 ${esc(q.username)} 下创建新的私密 Notebook，开始后消耗本周 GPU 配额。关闭本地页面不会停止云端任务。</p>
-      ${c.data_zip ? `<p class="notice">${plan.zip_password_saved ? '本次将自动使用已保存的 ZIP 解压密码。' + zipWarning : '本次不带解压密码。若 ZIP 已加密，请先返回训练配置设置密码。'}</p>` : ''}
       ${c.checkpoint_sync ? `<p>本次任务将在 ${esc(q.username)} 账号下新建一个私有 Kaggle Dataset。每次保存时仅上传 LoRA 权重和 SHA-256 校验文件，各版本会保留并占用存储空间。</p>` : ''}
       <dl>${pairs({ 输出名称: c.output_name, ...Object.fromEntries(inputs), 挂载资源: plan.sources.join('、'), 训练规格: plan.summary, 网络: plan.internet ? '允许联网' : '离线', 环境: c.use_pack ? pack.dataset : '在线安装', 'GPU 上限': Math.min(c.timeout_minutes, Math.floor(remaining)) + ' 分钟' })}</dl></div>`,
         '确认提交训练',
         async () => {
-          const saved = await api('submit', { cfg: c, confirm: 'T4', use_zip_password: plan.zip_password_saved })
+          const saved = await api('submit', { cfg: c, confirm: 'T4' })
           historyItems = [saved, ...historyItems.filter(job => job.ref !== saved.ref)]
           renderRecent()
           dialog.close()
@@ -580,10 +623,12 @@ async function presets() {
   const presetInput = $('#preset-name')
   const apply = (data) => {
     if (!dialog.open || !presetInput.isConnected) return
-    applyConfig(data)
+    const switched = (data.provider || 'kaggle') !== provider
+    applyConfig(presetForProvider(data))
     cacheDraft()
     dialog.close()
-    toast(cfg.data_ref ? '已载入预设' : '已载入预设，请选择训练集并核对分辨率')
+    toast(switched ? '已载入通用训练参数，请重新选择训练集并核对模型、精度及运行计划。'
+      : cfg.data_ref ? '已载入预设' : '已载入预设，请选择训练集并核对分辨率')
     recount()
   }
   names.forEach((name, i) => {
@@ -634,13 +679,19 @@ async function presets() {
 function route() {
   if (isMetricsPage()) stopMetrics()
   page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : 'train'
+  if (provider === 'modal' && page === 'datasets') page = 'model'
   if (dialog.open) dialog.close()
   $$('nav a').forEach((el) =>
     el.hash === '#' + page ? el.setAttribute('aria-current', 'page') : el.removeAttribute('aria-current'),
   )
   $('#title').textContent = titles[page]
   document.title = titles[page] + ' · LoRA Studio'
-  $('#subtitle').textContent =
+  $('#subtitle').textContent = (provider === 'modal' && {
+    data: '选择本机训练集，在确认提交训练后上传，任务结束后清理云端临时副本。',
+    model: '从 lora-models 选择模型或上传新权重，训练时以只读方式挂载。',
+    env: '检查 Modal 工作区、额度、训练镜像和存储卷。',
+    jobs: '查看当前 Modal 工作区的训练任务、日志、检查点和输出。',
+  }[page]) ||
     {
       train: !cfg.model_ref && !cfg.data_ref ? '首次使用请先在「运行环境」核对账号和配额，再选择模型和训练集。' : '',
       data: '整包上传 ZIP，或从文件夹勾选图文对，创建 Kaggle 私有 Dataset。',
@@ -666,6 +717,7 @@ function route() {
 async function init() {
   drawSurface()
   try {
+    if (!await initProvider()) return
     const boot = await api('config')
     account = boot.username || '未登录'
     defaultCfg = boot.defaults
@@ -673,12 +725,13 @@ async function init() {
     mossFiles = { model: boot.moss_dit_files, vae: [boot.moss_files.vae], qwen3: [boot.moss_files.qwen3] }
     aliases = boot.aliases
     schemas = boot.schemas
-    remoteWeights = migrateConfig(boot.weights)
+    modelDefaults = boot.model_defaults || {}
+    remoteWeights = migrateConfig(provider === 'modal' ? modelDefaults.anima : boot.weights)
     $('#username').textContent = account
-    draftKey = 'lora.studio.' + account
+    draftKey = 'lora.studio.' + (provider === 'modal' ? 'modal.' + account + '.' + boot.environment : account)
     const draft = JSON.parse(localStorage.getItem(draftKey) || '{}')
     applyConfig(draft.cfg || remoteWeights, draft.imageCount)
-    if (draft.cfg && !Object.hasOwn(draft.cfg, 'checkpoint_sync') && cfg.checkpoint_sync)
+    if (provider === 'kaggle' && draft.cfg && !Object.hasOwn(draft.cfg, 'checkpoint_sync') && cfg.checkpoint_sync)
       toast('已恢复旧草稿。新增的「同步中途权重」默认开启，需要联网，可在运行计划中关闭。')
     engineDrafts = draft.engineDrafts || {}
     for (const engine of Object.keys(engineDrafts)) engineDrafts[engine] = migrateConfig(engineDrafts[engine])
@@ -688,6 +741,9 @@ async function init() {
     refreshQuota()
     refreshJobs({ sync: true })
   } catch (e) {
+    $('#title').textContent = '连接失败'
+    $('#subtitle').textContent = '请点击账号头像重新检测登录，或刷新页面重试。'
+    $('#provider-picker').disabled = false
     error(e)
   }
 }

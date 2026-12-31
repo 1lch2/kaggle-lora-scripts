@@ -1,4 +1,5 @@
-"""Translate Studio training options into validated Kaggle job settings."""
+"""Validate and compile the Studio settings for each training engine."""
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -21,6 +22,7 @@ MOSS_DEFAULTS = dict(resolution=1024, height=0, train_batch_size=1, num_gpus=1, 
 MOSS_FILES = dict(pretrained_model_name_or_path="moss_image_base_bf16.safetensors",
                   qwen3="qwen3.5_9b_int8_convrot.safetensors", vae="flux2-vae_small.safetensors")
 MOSS_DIT_FILES = (MOSS_FILES["pretrained_model_name_or_path"], "moss_image_base_int8_convrot.safetensors")
+MOSS_MODAL_FILES = dict(MOSS_FILES, qwen3="qwen3.5_9b_bf16.safetensors")
 
 
 def _moss_number(key, label, default, description="", **limits):
@@ -135,8 +137,39 @@ for engine, groups in SCHEMAS.items():
                 field["options"][0]["label"] = "自动 · SDPA"
 
 
-def fields(engine):
-    return [f for group in SCHEMAS[engine] for f in group["fields"]]
+def _modal_schemas():
+    schemas = deepcopy({engine: SCHEMAS[engine] for engine in ("anima", "moss")})
+    excluded = PATHS | {"enable_base_weight", "base_weights", "base_weights_multiplier", "dim_from_weights",
+                        "full_fp16", "full_bf16"}
+    for group in schemas["anima"]:
+        group["fields"] = [f for f in group["fields"] if f["key"] not in excluded]
+        for f in group["fields"]:
+            if f["key"] == "mixed_precision":
+                f.update(defaultValue="bf16", options=[dict(value="bf16", label="BF16")],
+                         description="Modal 单卡训练使用 BF16 混合精度。")
+            if f["key"] == "save_precision":
+                f["defaultValue"] = "bf16"
+            if f["key"] == "save_state":
+                f.update(defaultValue=True, description="将优化器等训练状态保存到独立的检查点 Volume。")
+            if f["key"] == "output_dir":
+                f["description"] = "任务目录下的相对输出路径。"
+    for group in schemas["moss"]:
+        for f in group["fields"]:
+            if f["key"] == "save_every_n_steps":
+                f["defaultValue"] = 10
+                f["description"] = "0 仅导出最终 LoRA。开启后按步保存训练状态和 LoRA 到独立的检查点 Volume。"
+    return schemas
+
+
+_MODAL_SCHEMAS = _modal_schemas()
+
+
+def schemas_for(provider):
+    return _MODAL_SCHEMAS if provider == "modal" else SCHEMAS
+
+
+def fields(engine, provider=None):
+    return [f for group in schemas_for(provider)[engine] for f in group["fields"]]
 
 
 def validate(f, v):
@@ -144,7 +177,7 @@ def validate(f, v):
     if v == "" and f["type"] != "boolean" and not (f.get("options") and f.get("defaultValue")):
         return
     if f.get("options") and not any(v == o["value"] and not o.get("disabled") for o in f["options"]):
-        raise ValueError(f"{k} 的选项不受当前训练入口或 T4 支持")
+        raise ValueError(f"{k} 的选项不受当前训练入口或算力配置支持")
     if f["type"] == "boolean":
         ok = type(v) is bool
     elif f["type"] == "number":
@@ -160,7 +193,7 @@ def validate(f, v):
 
 def active(c):
     """Select only active branches. UI state may retain values for other branches."""
-    schema = fields(c["engine"])
+    schema = fields(c["engine"], c.get("provider"))
     supplied = c["advanced"]
     allowed = {f["key"] for f in schema if not any(f.get(k) for k in ("managed", "hidden", "disabled"))}
     if not isinstance(supplied, dict) or supplied.keys() - allowed:
@@ -195,7 +228,7 @@ def active(c):
             if k not in ("lr_scheduler", "resolution") and c[k] != value:
                 raise ValueError(f"MOSS-Image 当前仅支持 {k} = {value}")
         if c["resolution"] > 1024:
-            raise ValueError("MOSS-Image 单张 T4 的目标分辨率上限为 1024")
+            raise ValueError("MOSS-Image 的目标分辨率上限为 1024")
         if result["lr_warmup_steps"] >= result["max_train_steps"]:
             raise ValueError("学习率预热步数必须小于最大训练步数")
         result.update(output_dir="lora", logging_dir="logs", caption_extension=".txt")
@@ -208,8 +241,9 @@ def check(c, a):
             raise ValueError(message)
     if c["engine"] == "moss":
         # Applying the online fix to Heal or weights with the fix baked in is incorrect.
-        for key, name in MOSS_FILES.items():
-            names = MOSS_DIT_FILES if key == "pretrained_model_name_or_path" else (name,)
+        modal = c.get("provider") == "modal"
+        for key, name in (MOSS_MODAL_FILES if modal else MOSS_FILES).items():
+            names = MOSS_DIT_FILES if not modal and key == "pretrained_model_name_or_path" else (name,)
             require(not c[key] or Path(c[key]).name.lower() in names, f"MOSS-Image 请选择 {' 或 '.join(names)}")
         return
     for k in ("output_dir", "logging_dir"):
@@ -288,10 +322,12 @@ def compile_options(c):
     a = active(c)
     check(c, a)
     if c["engine"] == "moss":
+        modal = c.get("provider") == "modal"
         settings = {k: c[k] for k in BASIC if k not in ("resolution", "max_train_epochs")}
         settings.update({k: v for k, v in a.items() if k not in ("output_dir", "logging_dir", "caption_extension")})
         settings.update(model_train_type="moss-lora", output_name=c["output_name"],
-                        mixed_precision="fp16", fp16_fix="online", network_train_unet_only=True,
+                        mixed_precision="bf16" if modal else "fp16", fp16_fix="none" if modal else "online",
+                        network_train_unet_only=True,
                         cache_latents=True, cache_text_encoder_outputs=True, gradient_checkpointing=True)
         dataset = dict(batch_size=c["train_batch_size"], resolution=c["resolution"],
                        enable_bucket=True, bucket_no_upscale=True)

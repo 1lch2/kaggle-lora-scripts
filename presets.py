@@ -19,8 +19,12 @@ def _flat(c):
     fields.update({k: v for k, v in plan["subset"].items() if k != "num_repeats"})
     fields.update(resolution=str(c["resolution"]) + (f",{c['height']}" if c["height"] else ""),
                   dataset_repeats=c["dataset_repeats"], output_dir=plan["output"], logging_dir=plan["logs"])
-    paths = {k: str(PurePosixPath(_MOUNT, ref, path)) if ref else path
-             for k, (ref, path) in jobs._inputs(c).items() if path}
+    if c.get("provider") == "modal":
+        paths = {k: "/models/" + path if ref else path for k, (ref, path) in jobs._inputs(c).items()
+                 if path and k != "IMAGE_DIR"}
+    else:
+        paths = {k: str(PurePosixPath(_MOUNT, ref, path)) if ref else path
+                 for k, (ref, path) in jobs._inputs(c).items() if path}
     for key, (source, _) in _INPUTS.items():
         if source in paths:
             fields[key] = paths[source]
@@ -32,8 +36,14 @@ def _flat(c):
     return fields
 
 
+def _clear_local_selection(c):
+    if c.get("provider") == "modal":
+        c.update(data_ref="", train_data_dir=".", data_zip=False, data_groups=[])
+
+
 def dumps(cfg):
     c = jobs.normalize(cfg)
+    _clear_local_selection(c)
     fields = _flat(c)
     return toml(fields) + studio_comment(c, fields)
 
@@ -42,7 +52,11 @@ def _load_path(c, key, path):
     _, ref = _INPUTS[key]
     if not isinstance(path, str):
         raise ValueError(f"{key} 应为路径")
-    if path.startswith(_MOUNT):
+    if c.get("provider") == "modal" and path.startswith("/models/") and key != "train_data_dir":
+        if not (key in ("vae", "qwen3") and not c.get(ref) and c.get("model_ref")):
+            c[ref] = "lora-models"
+        c[key] = path.removeprefix("/models/")
+    elif path.startswith(_MOUNT):
         owner, rel = training.path_parts(path)
         if not (key in ("vae", "qwen3") and not c.get(ref) and owner == c.get("model_ref")):
             c[ref] = owner
@@ -75,6 +89,7 @@ def loads(text):
     raw = tomllib.loads(text)
     comment = next((line for line in text.splitlines() if line.startswith(STUDIO_PREFIX)), None)
     if not comment and ("advanced" in raw or "engine" in raw or raw.keys() & jobs.ALIASES.keys()):
+        _clear_local_selection(raw)
         return jobs.normalize(raw)
     # sd-scripts also accepts one level of section headings.
     fields = {}
@@ -83,9 +98,12 @@ def loads(text):
         if fields.keys() & section.keys():
             raise ValueError("TOML 分组中存在重复参数")
         fields.update(section)
-    c = jobs.defaults()
+    meta = jobs.migrate_config(json.loads(comment[len(STUDIO_PREFIX):])) if comment else {}
+    modal_path = (not comment and fields.get("mixed_precision") == "bf16"
+                  and str(fields.get("pretrained_model_name_or_path", "")).startswith("/models/"))
+    c = jobs.defaults(meta.get("provider", "modal" if modal_path else "kaggle"))
     if comment:
-        c.update(jobs.migrate_config(json.loads(comment[len(STUDIO_PREFIX):])))
+        c.update(meta)
     elif fields.get("model_train_type") == "moss-lora":
         c.update(training.MOSS_DEFAULTS, engine="moss")
     elif "qwen3" not in fields and fields.get("network_module") in ("networks.lora", "networks.dylora", "networks.oft"):
@@ -106,15 +124,16 @@ def loads(text):
     for key in _INPUTS:
         if key in fields:
             path = fields.pop(key)
-            if not runtime or str(path).startswith(_MOUNT):
+            if not runtime or str(path).startswith((_MOUNT, "/models/")):
                 _load_path(c, key, path)
+    _clear_local_selection(c)
     if comment or c["engine"] == "moss":
         # Preserve inactive UI branches and generated arguments. Explicit TOML edits win.
         c = jobs.normalize(c)
         original = _flat(c)
         fields = {k: v for k, v in fields.items() if original.get(k) != v}
     a = c["advanced"]
-    allowed = {f["key"]: f for f in training.fields(c["engine"])
+    allowed = {f["key"]: f for f in training.fields(c["engine"], c.get("provider"))
                if not any(f.get(k) for k in ("hidden", "disabled", "managed"))}
     fields.pop("dataset_config", None)
     if c["engine"] == "anima":

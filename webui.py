@@ -1,4 +1,4 @@
-"""Local browser interface for the signed-in Kaggle CLI account."""
+"""Local browser interface for Kaggle and Modal training."""
 import os
 import json
 import re
@@ -11,7 +11,6 @@ from threading import Lock
 from urllib.request import ProxyHandler, build_opener
 
 from flask import Flask, Response, abort, jsonify, request
-from kaggle import api
 from requests import RequestException
 from waitress import create_server
 from werkzeug.exceptions import HTTPException
@@ -22,9 +21,10 @@ import env_pack
 import jobs
 import job_sync
 import moss_pack
+import modal_runtime
+import modal_storage
 import presets
 import training
-import zip_passwords
 from cloud.data_layout import training_choices
 
 ROOT = Path(__file__).resolve().parent
@@ -36,6 +36,18 @@ app.config.update(MAX_CONTENT_LENGTH=2_000_000, TRUSTED_HOSTS=[HOST, "localhost"
 app.json.ensure_ascii = False
 preset_lock = Lock()
 transfers = Lock()
+login_lock = Lock()
+
+
+def is_modal():
+    return request.args.get("provider", "kaggle") == "modal"
+
+
+def job_backend():
+    if is_modal():
+        import modal_jobs
+        return modal_jobs
+    return jobs
 
 
 @app.before_request
@@ -45,6 +57,11 @@ def protect_local():
         abort(403)
     if request.headers.get("Sec-Fetch-Site") == "cross-site" and request.path != "/":
         abort(403)
+    if request.args.get("provider", "kaggle") not in ("kaggle", "modal"):
+        abort(400)
+    if is_modal() and request.endpoint in ("sources", "datasets", "delete_dataset",
+                                          "checkpoints", "download_checkpoint"):
+        abort(400)
     if request.method == "POST":
         if request.headers.get("Origin") != f"http://{request.host}" or not request.is_json:
             abort(403)
@@ -66,6 +83,9 @@ def private_response(resp):
 def failure(exc):
     if isinstance(exc, HTTPException):
         return jsonify(error=exc.description), exc.code
+    if is_modal() and (type(exc).__module__.startswith(("modal", "grpclib")) or
+                       isinstance(exc, (RequestException, subprocess.TimeoutExpired))):
+        return jsonify(error=f"Modal 请求失败（{type(exc).__name__}），请检查登录、网络及运行环境"), 502
     if isinstance(exc, RequestException):
         code = exc.response.status_code if exc.response is not None else 0
         info = {401:"请重新运行 setup-kaggle.cmd 授权", 403:"无权访问或资源不存在",
@@ -89,9 +109,55 @@ def ping():
     return "lora-studio-local"
 
 
+def kaggle_account():
+    try:
+        username = assets.api.get_config_value("username") or ""
+        return dict(username=username, error="")
+    except (Exception, SystemExit):
+        return dict(username="", error="未能检测 Kaggle 登录，请检查 CLI")
+
+
+@app.get("/api/accounts")
+def accounts():
+    return dict(kaggle=kaggle_account(), modal=modal_runtime.account())
+
+
+@app.post("/api/login")
+def login():
+    provider = request.json.get("provider")
+    if provider not in ("modal", "kaggle"):
+        abort(400)
+    if not login_lock.acquire(blocking=False):
+        raise ValueError("请先完成正在进行的浏览器授权")
+    try:
+        account = modal_runtime.account() if provider == "modal" else kaggle_account()
+        if account["username"]:
+            return {"ok": True}
+        args = ["modal", "setup"] if provider == "modal" else ["kaggle", "auth", "login"]
+        # The CLI owns browser authorization. Never return its URLs, codes or output to JS.
+        result = subprocess.run([sys.executable, "-X", "utf8", "-m", *args],
+                                creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0)
+        if result.returncode:
+            raise ValueError("CLI 登录未完成，请重试")
+        if provider == "kaggle":
+            try:
+                assets.api.authenticate()
+            except SystemExit:
+                raise ValueError("未能读取 Kaggle 登录，请重启工作台") from None
+        return {"ok": True}
+    finally:
+        login_lock.release()
+
+
 @app.get("/api/config")
 def config():
-    username = api.get_config_value("username")
+    if is_modal():
+        return dict(defaults=jobs.defaults("modal"), username=modal_runtime.workspace(),
+                    environment=modal_runtime.ENV, schemas=training.schemas_for("modal"),
+                    weights={}, model_defaults=modal_storage.model_defaults(), aliases=jobs.ALIASES,
+                    moss_defaults=training.MOSS_DEFAULTS, moss_files=training.MOSS_MODAL_FILES,
+                    moss_dit_files=[training.MOSS_MODAL_FILES["pretrained_model_name_or_path"]])
+    username = assets.api.get_config_value("username")
     weights = {}
     local = ROOT / ".local/anima-weights.json"
     if local.is_file():
@@ -103,6 +169,9 @@ def config():
 
 @app.get("/api/quota")
 def quota():
+    if is_modal():
+        return modal_runtime.quota()
+    from kaggle import api
     user = api.get_config_value("username")
     if not user:
         raise ValueError("尚未登录，请运行 setup-kaggle.cmd，完成后重启 WebUI")
@@ -129,6 +198,8 @@ def environment_pack():
 
 @app.get("/api/environment")
 def environment():
+    if is_modal():
+        return modal_runtime.environment(request.args.get("engine", "anima"))
     return environment_pack().status()
 
 
@@ -136,6 +207,13 @@ def environment():
 def build():
     if request.json.get("confirm") != "CPU":
         abort(400)
+    if is_modal():
+        if not transfers.acquire(blocking=False):
+            raise RuntimeError("正在传输文件或部署，请等待完成")
+        try:
+            return modal_runtime.deploy(request.json["engine"], request.json["workspace"])
+        finally:
+            transfers.release()
     return environment_pack().build()
 
 
@@ -157,10 +235,6 @@ def delete_dataset():
         raise RuntimeError("已有文件正在传输或任务正在删除，请等待完成")
     try:
         dataset_manager.delete(request.json["ref"], request.json.get("typed_ref"))
-        try:
-            zip_passwords.save(jobs._user(), request.json["ref"], None, "")
-        except RuntimeError:
-            return {"ok": True, "warning": "Dataset 已删除，但未能清除本机凭据库中的 ZIP 密码"}
         return {"ok": True}
     finally:
         transfers.release()
@@ -168,11 +242,17 @@ def delete_dataset():
 
 @app.get("/api/files")
 def files():
+    if is_modal():
+        if request.args.get("ref") != "lora-models":
+            abort(400)
+        return jsonify(modal_storage.models())
     return jsonify(assets.source_files(request.args.get("ref", "")))
 
 
 @app.get("/api/training-inputs")
 def training_inputs():
+    if is_modal():
+        return dict(files=[], choices=[modal_storage.input_info(request.args.get("ref", ""))])
     files = assets.source_files(request.args.get("ref", ""))
     choices = training_choices([f["path"] for f in files], request.args.get("ext", ".txt"),
                                request.args.get("json") == "1")
@@ -222,32 +302,23 @@ def thumbnail():
 @app.post("/api/upload")
 def upload():
     data = request.json
-    if data.get("confirm") != "private" or not data.get("paths"):
+    if not is_modal() and (data.get("confirm") != "private" or not data.get("paths")):
         raise ValueError("请确认上传选中的文件到私有 Dataset")
     if not transfers.acquire(blocking=False):
         raise RuntimeError("已有文件正在传输，请等待完成")
     try:
-        return assets.upload(data["token"], data["slug"], data["title"], data["paths"],
-                             zip_password=data.get("zip_password", ""))
+        if is_modal():
+            return modal_storage.upload_models(data)
+        return assets.upload(data["token"], data["slug"], data["title"], data["paths"])
     finally:
         transfers.release()
 
 
-@app.post("/api/zip-password")
-def zip_password():
-    data = request.json
-    account, ref, path = jobs._user(), data["ref"], data["path"]
-    if not isinstance(path, str) or not path.lower().endswith(".zip"):
-        raise ValueError("请选择训练集 ZIP")
-    if "password" in data:
-        zip_passwords.save(account, ref, path, data["password"])
-    return {"saved": bool(zip_passwords.lookup(account, ref, path))}
-
-
-def _archive_password(cfg):
-    if cfg.get("data_zip") and cfg.get("data_ref"):
-        return zip_passwords.lookup(jobs._user(), cfg["data_ref"], cfg["train_data_dir"])
-    return ""
+@app.post("/api/select-input")
+def select_input():
+    if not is_modal():
+        abort(400)
+    return modal_storage.select_input(request.json["token"], request.json["paths"])
 
 
 def preset_path(name):
@@ -294,26 +365,47 @@ def preset_action():
 @app.post("/api/preview")
 def preview():
     plan = jobs.preview(request.json["cfg"])
-    plan["zip_password_saved"] = bool(_archive_password(plan["cfg"]))
+    if is_modal() != (plan["cfg"].get("provider") == "modal"):
+        raise ValueError("请核对算力提供商")
     return plan
 
 
 @app.post("/api/submit")
 def submit():
+    data = request.json
+    if is_modal():
+        if data.get("confirm") != "MODAL":
+            raise ValueError("请确认上传并使用 Modal GPU")
+        cfg = jobs.normalize(data["cfg"])
+        if cfg.get("provider") != "modal":
+            raise ValueError("请核对 Modal 运行设置")
+        if not transfers.acquire(blocking=False):
+            raise RuntimeError("正在传输文件或提交任务，请等待完成")
+        try:
+            cost = modal_runtime.check_budget(cfg, data)
+            return job_backend().submit(cfg, cost, expected_workspace=data["workspace"])
+        finally:
+            transfers.release()
     if request.json.get("confirm") != "T4":
         raise ValueError("请确认使用 T4 额度")
     cfg = jobs.normalize(request.json["cfg"])
-    password = _archive_password(cfg)
-    if bool(password) != (request.json.get("use_zip_password") is True):
-        raise ValueError("ZIP 密码设置已变化，请重新确认训练")
-    return jobs.submit(cfg, zip_password=password)
+    if cfg.get("provider") == "modal":
+        raise ValueError("请切换到 Modal 提交")
+    return jobs.submit(cfg)
 
 
 @app.get("/api/jobs")
 def history():
     if request.args.get("sync") == "1":
-        return jsonify(job_sync.sync())
-    return jsonify(jobs.list_jobs())
+        return jsonify(job_backend().sync() if is_modal() else job_sync.sync())
+    return jsonify(job_backend().list_jobs())
+
+
+@app.post("/api/jobs/cancel")
+def cancel_job():
+    if not is_modal() or request.json.get("confirm") is not True:
+        abort(400)
+    return job_backend().cancel(request.json["ref"])
 
 
 @app.post("/api/jobs/delete")
@@ -323,7 +415,8 @@ def delete_job():
     if not transfers.acquire(blocking=False):
         raise RuntimeError("已有文件正在传输或任务正在删除，请等待完成")
     try:
-        job_sync.delete(request.json["ref"])
+        backend = job_backend() if is_modal() else job_sync
+        backend.delete(request.json["ref"])
         return {"ok": True}
     finally:
         transfers.release()
@@ -331,22 +424,22 @@ def delete_job():
 
 @app.get("/api/status")
 def job_status():
-    return jobs.status(request.args["ref"])
+    return job_backend().status(request.args["ref"])
 
 
 @app.get("/api/logs")
 def logs():
-    return dict(text=jobs.logs(request.args["ref"]))
+    return dict(text=job_backend().logs(request.args["ref"]))
 
 
 @app.get("/api/metrics")
 def metrics():
-    return jobs.metrics(request.args["ref"])
+    return job_backend().metrics(request.args["ref"])
 
 
 @app.get("/api/performance")
 def performance():
-    return jobs.metrics(request.args["ref"], "LORA_GPU ")
+    return job_backend().metrics(request.args["ref"], "LORA_GPU ")
 
 
 @app.get("/api/checkpoints")
@@ -366,7 +459,7 @@ def download_checkpoint():
 
 @app.get("/api/outputs")
 def outputs():
-    return jobs.outputs(request.args["ref"])
+    return job_backend().outputs(request.args["ref"])
 
 
 @app.post("/api/download")
@@ -374,7 +467,7 @@ def download():
     if not transfers.acquire(blocking=False):
         raise RuntimeError("已有文件正在传输，请等待完成")
     try:
-        return jobs.download(request.json["ref"], request.json.get("files"))
+        return job_backend().download(request.json["ref"], request.json.get("files"))
     finally:
         transfers.release()
 

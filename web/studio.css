@@ -235,9 +235,29 @@ progress::-moz-progress-bar {
 .user {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 19px 8px 24px;
+  justify-content: start;
+  width: 100%;
+  text-align: left;
+  gap: 9px;
+  padding: 16px 6px;
+  margin-bottom: 8px;
+  border: 0;
   border-top: 1px solid #303346;
+  background: transparent;
+}
+.user:hover {
+  background: #24283b;
+  border-color: #393e57;
+}
+.user .identity {
+  flex: 1;
+  min-width: 0;
+}
+.identity > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .user strong {
   color: #fff;
@@ -245,6 +265,7 @@ progress::-moz-progress-bar {
 }
 .avatar {
   display: grid;
+  flex: none;
   place-items: center;
   color: #27b1f4;
   width: 36px;
@@ -252,6 +273,36 @@ progress::-moz-progress-bar {
   background: #27354b;
   border-radius: 50%;
   font: 600 25px/1 'Segoe UI';
+}
+.avatar.modal {
+  background: #184a43;
+  color: #73e7b6;
+}
+.providers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.providers > section {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 18px;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.providers > [aria-current] {
+  border-color: var(--accent);
+  background: #faf9ff;
+}
+.providers h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.providers button {
+  margin-top: auto;
 }
 .connected:before,
 .tag:before {
@@ -612,7 +663,8 @@ input[type='checkbox'] {
 }
 .segmented {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 3px;
   background: #f2f3f8;
   border: 0;
@@ -768,6 +820,9 @@ dd {
 }
 .plan label {
   margin-top: 16px;
+}
+#modal-plan .fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .submit {
   margin-top: 21px;
@@ -1208,6 +1263,9 @@ details > summary {
     grid-column: 2;
     grid-row: 1;
     padding: 0;
+    display: flex;
+    gap: 9px;
+    align-items: center;
     justify-self: end;
   }
   .quota {
@@ -1220,7 +1278,8 @@ details > summary {
     padding: 0;
   }
   .quota .row span,
-  .user,
+  .user .identity,
+  .user [data-icon],
   .quota progress,
   .quota #reset,
   nav .group {
@@ -1228,6 +1287,17 @@ details > summary {
   }
   #remaining b {
     font-size: 15px;
+  }
+  .user {
+    padding: 0;
+    margin: 0;
+    width: auto;
+    border: 0;
+  }
+  .user .avatar {
+    width: 32px;
+    height: 32px;
+    font-size: 20px;
   }
   .brand {
     padding: 14px 0;
@@ -1312,6 +1382,9 @@ details > summary {
   }
 }
 @media (max-width: 500px) {
+  .providers {
+    grid-template-columns: 1fr;
+  }
   nav {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));

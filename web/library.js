@@ -47,39 +47,6 @@ function cleanRef(value) {
 function referenceInput() {
   return `<div class="path-row"><label>引用 Kaggle Dataset<input id="reference" placeholder="owner/slug 或 Dataset 链接" spellcheck="false"></label>${btn('read-ref', '读取文件', 'folder')}</div>`
 }
-const zipWarning = '仅使用专用密码。提交训练后，能查看云端私有 Notebook 源码的人也能看到密码。'
-function zipPasswordField() {
-  return `<label>ZIP 解压密码（可选）<input data-zip-password type="password" autocomplete="new-password" spellcheck="false" placeholder="传统 ZIP 加密（ZipCrypto）"></label>
-    <p class="muted">密码保存在本机系统凭据库，按账号、Dataset 和文件路径匹配。${zipWarning}</p>`
-}
-async function showZipPassword(info, ref, path) {
-  const target = { ref, path }
-  const button = $('#edit-zip-password', info)
-  try {
-    const { saved } = await api('zip-password', target)
-    button.textContent = saved ? '解压密码已保存 · 修改' : '设置解压密码'
-    button.onclick = () => {
-      modal('ZIP 解压密码', `<div class="block"><p class="task-name">${esc(ref + '/' + path)}</p>
-        ${zipPasswordField()}<p class="notice">云端已有的 ZIP 无法在本机校验密码。${saved ? '留空保存将清除本机密码，已提交的 Notebook 不受影响。' : ''}</p></div>`,
-        cancel + btn('save-zip-password', '保存', 'check', 'primary'))
-      const input = $('[data-zip-password]', body)
-      dialog.addEventListener('close', () => { input.value = '' }, { once: true })
-      action('#save-zip-password', async () => {
-        if (!saved && !input.value) throw Error('请输入解压密码')
-        const result = await api('zip-password', { ...target, password: input.value })
-        input.value = ''
-        if (!input.isConnected) return
-        dialog.close()
-        renderSlots()
-        toast(result.saved ? '已保存 ZIP 解压密码' : '已清除本机 ZIP 解压密码')
-      })
-    }
-  } catch (e) {
-    button.textContent = '密码状态不可用 · 重试'
-    button.title = e.message
-    button.onclick = () => showZipPassword(info, ref, path)
-  }
-}
 async function trainingInputs(ref) {
   const ext = parameterValues.caption_extension || '.txt'
   return api('training-inputs?ref=' + encodeURIComponent(ref) + '&ext=' + encodeURIComponent(ext) +
@@ -120,6 +87,19 @@ function remotePanel() {
 }
 function openPicker(key) {
   const kind = key === 'data' ? 'data' : 'model'
+  if (provider === 'modal') {
+    if (kind === 'data') {
+      dialog.close()
+      location.hash = 'data'
+      return
+    }
+    modal('选择' + slots[key], '<p class="muted" id="loading-models">正在读取 lora-models…</p>', cancel)
+    const loading = $('#loading-models')
+    api('files?ref=lora-models').then(files => {
+      if (loading.isConnected && dialog.open) pickFiles(key, 'lora-models', files)
+    }).catch(err => { loading.textContent = err.message })
+    return
+  }
   modal('选择' + slots[key], remotePanel(), btn('local', '从本机上传', 'upload') + cancel)
   $('#local').onclick = () => {
     dialog.close()
@@ -187,7 +167,7 @@ function pickFiles(key, ref, files, choices, manual = false) {
       item.target = Object.keys(mossFiles).find(k => mossFiles[k].includes(name))
     }
   }
-  if (key === 'qwen3' && !moss) {
+  if (key === 'qwen3' && !moss && provider !== 'modal') {
     for (const { path } of files.filter((f) => /(^|\/)config\.json$/.test(f.path))) {
       const prefix = path.slice(0, -11)
       if (items.some((f) => f.path.startsWith(prefix) && !f.path.slice(prefix.length).includes('/')))
@@ -235,14 +215,21 @@ function pickFiles(key, ref, files, choices, manual = false) {
               return `<button class="pick" ${disabled ? 'disabled' : ''}>${icon(data || item.dir ? 'folder' : 'file')}<span>${esc(item.path === '.' ? '根目录' : item.path)}<small class="muted">${desc}</small></span>${icon('right')}</button>`
             })
             .join('')
-        : `<p class="notice">没有找到${data ? '包含图片的目录' : '可用的 .safetensors 权重'}。若刚上传，请等待 Kaggle 处理完成后刷新。</p>`
+        : `<p class="notice">没有找到${data ? '包含图片的目录' : '可用的 .safetensors 权重'}。${provider === 'modal' ? '请先上传模型。' : '若刚上传，请等待 Kaggle 处理完成后刷新。'}</p>`
     }</div>
     ${data ? '<p class="muted">整组使用子目录名称中的重复次数，单个目录使用表单的重复次数。</p>' : ''}
-    <details><summary>查看文件清单</summary><pre class="log section-gap" aria-label="Dataset 文件清单" tabindex="0">${esc(files.map((f) => f.path + '  ' + bytes(f.bytes)).join('\n'))}</pre></details></div>`,
-    btn('back-source', '返回') + outLink('https://www.kaggle.com/datasets/' + ref),
+    <details><summary>查看文件清单</summary><pre class="log section-gap" aria-label="文件清单" tabindex="0">${esc(files.map((f) => f.path + '  ' + bytes(f.bytes)).join('\n'))}</pre></details></div>`,
+    provider === 'modal' ? btn('back-source', '前往模型库', 'cube') + cancel
+      : btn('back-source', '返回') + outLink('https://www.kaggle.com/datasets/' + ref),
     true,
   )
-  $('#back-source').onclick = () => (isPage ? dialog.close() : openPicker(key))
+  $('#back-source').onclick = () => {
+    if (provider === 'modal') {
+      dialog.close()
+      location.hash = 'model'
+    } else if (isPage) dialog.close()
+    else openPicker(key)
+  }
   const rows = $$('.pick', body)
   rows.forEach((el, i) => (el.onclick = () => choose(moss ? items[i].target : $('#model-kind')?.value || key, items[i])))
   if ($('#filter'))
@@ -334,9 +321,8 @@ function confirmDeleteDataset(item, remove, onDeleted) {
     deletingDatasets.add(item.ref)
     remove.disabled = true
     if (input) input.disabled = true
-    let result
     try {
-      result = await api('datasets/delete', { ref: item.ref, confirm: true, typed_ref: input?.value || '' })
+      await api('datasets/delete', { ref: item.ref, confirm: true, typed_ref: input?.value || '' })
     } catch (err) {
       if (!remove.isConnected && page === 'datasets') datasetsPage()
       if (confirm.isConnected) throw err
@@ -352,20 +338,25 @@ function confirmDeleteDataset(item, remove, onDeleted) {
     const saved = remembered()
     delete saved[item.ref]
     localStorage.setItem(draftKey + '.sources', JSON.stringify(saved))
-    toast(result.warning || '已删除 ' + item.ref)
+    toast('已删除 ' + item.ref)
   }, '正在删除…')
 }
 
 function libraryPage(kind) {
   const data = kind === 'data'
+  const onModal = provider === 'modal'
+  const hint = onModal && data
+    ? '选择 ZIP 后自动统计图片和重复次数，也可选择带同名 TXT 标签的图片文件夹。确认提交训练后，才会将所选内容上传到工作区。'
+    : data ? 'ZIP 整包原样上传，由 Notebook 解压并读取重复次数目录。选择文件夹可预览并勾选有同名 UTF-8 标签的图片。确认后才会上传。'
+    : '扫描 .safetensors 权重，支持同时选择底模、VAE 和文本编码器。扫描只读取本地文件。'
   $('#header-tools').innerHTML = btn('return-train', '返回训练配置', 'sliders')
   $('#return-train').onclick = () => (location.hash = 'train')
   $('#resources').innerHTML = `<div class="stack">
     <div class="resource-grid"><article class="block"><h2 data-icon>${icon('folder')}本地${titles[kind]}</h2>
     <label>本机路径<input id="local-path" placeholder="${data ? '粘贴训练集文件夹或 ZIP 路径' : '粘贴文件夹或 .safetensors 文件路径'}"></label>
-    <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', data ? '准备上传' : '扫描预览', 'images', 'primary')}</div>
-    <p class="muted">${data ? 'ZIP 整包原样上传，由 Notebook 解压并读取重复次数目录。选择文件夹可预览并勾选有同名 UTF-8 标签的图片。确认后才会上传。' : '扫描 .safetensors 权重，支持同时选择底模、VAE 和文本编码器。扫描只读取本地文件。'}</p>
-    </article><article>${remotePanel()}</article></div><div id="scanned"></div></div>`
+    <div class="actions">${btn('dir', '选择文件夹', 'folder')}${btn('file', data ? '选择 ZIP' : '选择文件', 'file')}${btn('scan', data && !onModal ? '准备上传' : '扫描预览', 'images', 'primary')}</div>
+    <p class="muted">${hint}</p>
+    </article><article>${onModal ? modalSourcePanel(data) : remotePanel()}</article></div><div id="scanned"></div></div>`
   const input = $('#local-path')
   input.value = scans[kind]?.path || ''
   function clearScan() {
@@ -401,8 +392,59 @@ function libraryPage(kind) {
     if (e.key === 'Enter') $('#scan').click()
   }
   if (scans[kind]) renderScan(kind)
-  fillRemote(kind, $('.remote', $('#resources')))
+  if (!onModal) fillRemote(kind, $('.remote', $('#resources')))
+  else if (!data) {
+    const list = $('#modal-files')
+    action('#refresh-models', async () => {
+      list.textContent = '正在读取权重…'
+      try {
+        const files = await api('files?ref=lora-models')
+        if (!list.isConnected) return
+        const models = files.filter(f => /\.safetensors$/i.test(f.path))
+        list.innerHTML = models.map(f => `<button class="pick">${icon('cube')}<span>${esc(f.path)}
+          <small class="muted">${bytes(f.bytes)}</small></span>${icon('right')}</button>`).join('') || '暂无模型'
+        $$('.pick', list).forEach((b, i) => b.onclick = () => pickFiles('model', 'lora-models', [models[i]]))
+      } catch (e) {
+        list.textContent = e.message
+      }
+    })
+    $('#refresh-models').click()
+  }
 }
+function modalSourcePanel(data) {
+  if (data) return `<div class="block"><h2 data-icon>${icon('cloud')}临时训练集</h2>
+    <dl>${pairs({ 目标工作区: workspaceName(), 临时存储: 'lora-inputs',
+      当前选择: cfg.data_ref ? cfg.data_zip ? cfg.train_data_dir : imageCount + ' 对图文' : '未选择' })}</dl>
+    <p class="muted">任务结束后清理训练集。重启工作台或复用任务时需要重新选择本机文件。</p></div>`
+  return `<div class="block"><div class="row"><h2 data-icon>${icon('cloud')}lora-models</h2>
+    ${btn('refresh-models', '刷新', 'refresh', 'bare')}</div>
+    <p class="muted">点击权重以用于当前 ${esc(cfg.engine.toUpperCase())} 训练。</p>
+    <div class="choices" id="modal-files"></div></div>`
+}
+
+function selectModalFiles(scan, data, files) {
+  const selection = { token: scan.token, paths: files.map(f => f.path) }
+  if (data) return busy($('#upload'), async () => {
+    const selected = await api('select-input', selection)
+    if (scans.data !== scan || page !== 'data') return
+    setAsset('data', selected.ref, selected.path, selected)
+    location.hash = 'train'
+    toast('已选择本机训练集，确认提交训练后再上传。')
+  })
+  confirmAction('上传到 Modal 模型卷',
+    `<div class="block"><dl>${pairs({ 目标工作区: workspaceName(), 私有模型卷: 'lora-models',
+      权重数量: files.length, 上传大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
+      <pre class="log">${esc(files.map(f => f.path).join('\n'))}</pre>
+      <p class="notice">权重将持久保存在工作区。上传期间请保持本机工作台运行。</p></div>`,
+    '确认上传', async () => {
+      await api('upload', { ...selection, kind: 'model', confirm: true, workspace: account })
+      if (scans.model === scan) delete scans.model
+      dialog.close()
+      if (page === 'model') libraryPage('model')
+      toast('已上传至 lora-models')
+    })
+}
+
 function renderScan(kind) {
   const scan = scans[kind],
     data = kind === 'data'
@@ -422,7 +464,7 @@ function renderScan(kind) {
     ${scan.files
       .map(
         (f, i) => `<label class="${data ? '' : 'check line'}">
-      ${data ? `<img src="/api/thumbnail?token=${scan.token}&amp;path=${encodeURIComponent(f.path)}" loading="lazy" width="180" height="133" alt="${esc(f.name)}">` : ''}
+      ${data ? `<img src="/api/thumbnail?token=${scan.token}&amp;path=${encodeURIComponent(f.path)}&amp;provider=${provider}" loading="lazy" width="180" height="133" alt="${esc(f.name)}">` : ''}
       <span class="check"><input type="checkbox" value="${i}" checked>${esc(f.path)}</span>
       <span class="muted">${data ? esc(f.caption) : bytes(f.bytes)}</span>
       ${f.path !== f.name ? `<span class="muted">上传为 ${esc(f.name)}</span>` : ''}
@@ -431,9 +473,11 @@ function renderScan(kind) {
       .join('')}</div>`
         : ''
     }
-    ${scan.count ? `<div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
+    ${scan.count && provider === 'modal' ? `<div class="row line">
+      <span class="muted">${data ? scan.archive ? '提交训练时会上传完整 ZIP。' : '只选取勾选的图文对。' : '权重将保存到 lora-models。'}</span>
+      ${btn('upload', data ? '用于训练' : '上传选中项', data ? 'check' : 'upload', 'primary')}</div>`
+      : scan.count ? `<div class="fields"><label>Dataset 标题<input id="dataset-title" maxlength="50" value="${suggested}"></label>
     <label>标识 · slug<input id="dataset-slug" maxlength="50" value="${suggested}"></label></div>
-    ${scan.archive ? zipPasswordField() + '<p class="muted">仅用于已加密的 ZIP。填写后会在本机试读一个加密文件，原包上传，不会重新加密。</p>' : ''}
     <div class="row line"><span class="muted">只新建私有 Dataset。${scan.archive ? '包内所有文件都会上传，包括非训练文件。' : '保留本地原件，上传时合并至根目录。'}</span>${btn('upload', scan.archive ? '上传 ZIP' : '上传选中项', 'upload', 'primary')}</div>`
         : ''
     }
@@ -441,16 +485,15 @@ function renderScan(kind) {
   if (!scan.count) return
   const selected = scan.archive ? () => scan.files : bindFileSelection(scan)
   $('#upload').onclick = () => {
+    if (provider === 'modal') return selectModalFiles(scan, data, selected())
     const slug = $('#dataset-slug').value.trim(),
       title = $('#dataset-title').value.trim()
     if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug) || slug.length < 6 || title.length < 6)
       return toast('标题和标识至少 6 个字符，标识使用小写字母、数字和单词间短横线')
     const files = selected()
-    const password = $('[data-zip-password]', $('#scanned'))
     confirmAction(
       '上传到 Kaggle',
       `<div class="block"><dl>${pairs({ '新建私有 Dataset': account + '/' + slug, 标题: title, 上传内容: scan.archive ? files[0].name : files.length + (data ? ' 对图片和标签' : ' 个权重文件'), 大小: bytes(files.reduce((n, f) => n + f.bytes, 0)) })}</dl>
-      ${password?.value ? `<p>解压密码将保存在本机，不随 Dataset 上传。${zipWarning}</p>` : ''}
       <p class="notice">${scan.archive ? '原始 ZIP 将完整发送到 Kaggle，包内文件不会经过筛选。' : '选中的文件会发送到 Kaggle。'}请确认你有权上传这些内容，传输完成前请保持本地服务运行。</p></div>`,
       '确认私密上传',
       async () => {
@@ -459,15 +502,13 @@ function renderScan(kind) {
           slug,
           title,
           paths: files.map((f) => f.path),
-          zip_password: password?.value || undefined,
           confirm: 'private',
         })
-        if (password) password.value = ''
         remember(result.ref, kind)
         delete scans[kind]
         dialog.close()
         if (page === kind) libraryPage(kind)
-        toast(result.warning || '已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')
+        toast('已上传 ' + result.ref + '，Kaggle 处理完成后即可选择')
       },
     )
   }
@@ -475,9 +516,11 @@ function renderScan(kind) {
 function bindFileSelection(scan) {
   const checkboxes = $$('#review input'),
     all = $('#all')
+  if (scan.checked) checkboxes.forEach(c => { c.checked = scan.checked.has(c.value) })
   const selected = () => checkboxes.filter((c) => c.checked).map((c) => scan.files[c.value])
   function selection() {
     const files = selected()
+    if (provider === 'modal') scan.checked = new Set(checkboxes.filter(c => c.checked).map(c => c.value))
     all.checked = files.length === scan.count
     all.indeterminate = !all.checked && files.length > 0
     $('#checked').textContent =

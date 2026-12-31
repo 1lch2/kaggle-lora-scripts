@@ -18,7 +18,7 @@ function parameterField(f, index, basic = false) {
   const key = esc(f.key)
   const attr = `name="${key}" id="${id}" data-option="${index}" ${basic ? '' : 'aria-describedby="hint-' + index + '"'} ${f.disabled ? 'disabled' : ''}`
   let label = `<label for="${id}">${esc(f.label)}</label>`
-  if (f.role === 'filepicker' && f.key !== 'output_dir' || ['prompt_file', 'base_weights'].includes(f.key))
+  if (provider !== 'modal' && (f.role === 'filepicker' && f.key !== 'output_dir' || ['prompt_file', 'base_weights'].includes(f.key)))
     label = `<div class="row">${label}<button type="button" class="bare link" data-pick="${index}">选择 Dataset</button></div>`
   let control, wide = false
   if (f.options) {
@@ -73,7 +73,9 @@ function drawParameters() {
       <div class="fields">${rows.map(f => parameterField(f, definitions.indexOf(f))).join('')}</div>
     </details>`
   }).join('')
-  $('#anima-defaults').hidden = cfg.engine !== 'anima' || !remoteWeights.pretrained_model_name_or_path
+  const defaults = provider === 'modal' ? modelDefaults[cfg.engine] : cfg.engine === 'anima' && remoteWeights
+  $('#anima-defaults').hidden = !defaults?.pretrained_model_name_or_path
+  $('#anima-defaults').textContent = provider === 'modal' ? '填入默认权重' : '填入 Anima v1.0 权重'
   syncParameters()
 }
 function syncParameters() {
@@ -158,11 +160,12 @@ function switchEngine(old) {
     }
   }
   const empty = Object.fromEntries(weightKeys.map(k => [k, '']))
-  Object.assign(cfg, engineDrafts[cfg.engine] || { ...empty, ...(cfg.engine === 'anima' ? remoteWeights : {}), advanced: {} })
+  const weights = provider === 'modal' ? modelDefaults[cfg.engine] : cfg.engine === 'anima' && remoteWeights
+  Object.assign(cfg, engineDrafts[cfg.engine] || { ...empty, ...weights, advanced: {} })
   renderConfig()
 }
 $('#anima-defaults').onclick = () => {
-  Object.assign(cfg, remoteWeights)
+  Object.assign(cfg, provider === 'modal' ? modelDefaults[cfg.engine] : remoteWeights)
   renderSlots()
   cacheDraft()
 }

@@ -21,7 +21,6 @@ def cleanup_training_zip():
 
 def unpack_training_zip(path):
     import tempfile
-    import zlib
     global _training_zip_temp
 
     with zipfile.ZipFile(path) as archive:
@@ -40,11 +39,6 @@ def unpack_training_zip(path):
             selected.add(name)
             label = str(photo.with_suffix(".json"))
             selected.add(label if PLAN["json_labels"] and label in files else str(photo.with_suffix(ext)))
-        if any(files[name].flag_bits & 1 for name in selected):
-            password = get_zip_password() if globals().get("get_zip_password") else None
-            if not password:
-                raise ValueError("训练集 ZIP 已加密，请设置对应的解压密码后重新提交")
-            archive.setpassword(password.encode("utf-8"))
         _training_zip_temp = tempfile.TemporaryDirectory(prefix="lora-zip-")
         root = Path(_training_zip_temp.name)
         if sum(files[p].file_size for p in selected) > shutil.disk_usage(root).free:
@@ -57,10 +51,6 @@ def unpack_training_zip(path):
                     shutil.copyfileobj(src, out)
             except NotImplementedError:
                 raise ValueError("ZIP 压缩方式不受支持，请使用标准 Deflate 压缩") from None
-            except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError):
-                if files[name].flag_bits & 1:
-                    raise ValueError("训练集 ZIP 解压密码错误或文件损坏") from None
-                raise
         return root, groups
 
 

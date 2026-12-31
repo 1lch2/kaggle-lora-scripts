@@ -14,13 +14,6 @@ def _zip_parts(name):
     return parts
 
 
-def check_zip_encryption(info):
-    # WinZip AES uses compression method 99. Bit 6 denotes strong encryption.
-    if info.compress_type == 99 or info.flag_bits & 0x40:
-        raise ValueError("仅支持传统 ZIP 加密（ZipCrypto），不支持 AES 或其他强加密")
-    return bool(info.flag_bits & 1)
-
-
 def zip_entries(archive):
     """Only normal, unambiguous members under a relative archive root."""
     files = {}
@@ -33,7 +26,8 @@ def zip_entries(archive):
         kind = stat.S_IFMT(info.external_attr >> 16)
         if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
             raise ValueError(f"ZIP 包含链接或特殊文件 {name}")
-        check_zip_encryption(info)
+        if info.flag_bits & 0x41 or info.compress_type == 99:
+            raise ValueError("不支持加密训练集，请使用普通 ZIP")
         if info.is_dir() or any(p.startswith(".") or p == "__MACOSX" for p in parts):
             continue
         if name in files:

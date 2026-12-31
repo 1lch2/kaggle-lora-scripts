@@ -33,15 +33,16 @@ def prepare_moss(base, repo, work, paths, plan, cfg, staged):
         caption.update(shuffle=settings["shuffle_caption"], keep_first=settings["keep_tokens"],
                        tag_dropout=settings["caption_tag_dropout_rate"])
 
-    # Keep the native FP16 recipe's online residual fix. Its GPU/CPU optimizer
-    # streaming preset only supports AdamW, so keep the 8-bit states on the GPU.
+    # The T4 recipe needs online residual scaling. BF16 uses the upstream 24 GiB recipe.
+    bf16 = settings["mixed_precision"] == "bf16"
+    recipe = "recipes_lora_24g_bf16.py" if bf16 else "recipes_lora_16g_fp16.py"
     options = dict(
         WEIGHTS=str(models), BASE_PRECISION="auto", INT8_COMPUTE=False,
         DATASETS=[dict(source="kohya", path=str(data), repeat_prefix="first", txt_as=caption["template"])],
         TARGET_AREA=cfg["resolution"] ** 2, UPSCALE="never", BATCHING="count", BATCH_SIZE=1,
         CACHE_DIR=str(base / "cache"), CAPTION_VARIANTS=settings.get("caption_variants", 1), CAPTION=caption,
         TEXT_DROP=settings["caption_dropout_rate"], FLIP=settings["flip_aug"],
-        TEXT_ENCODE=dict(precision="auto", dtype="fp16", int8_compute=False),
+        TEXT_ENCODE=dict(precision="auto", dtype=settings["mixed_precision"], int8_compute=False),
         VAE_ENCODE=dict(compile="off", batch=1), VAE_DTYPE="fp32",
         NUM_WORKERS=1, DATA_SCAN_WORKERS=1, MEMORY_PROFILE="ckpt-resident",
         TUNE="off", OPTIMIZER="adamw8bit", WEIGHT_DECAY=settings["weight_decay"],
@@ -54,6 +55,9 @@ def prepare_moss(base, repo, work, paths, plan, cfg, staged):
         SAVE_EVERY=settings["save_every_n_steps"], KEEP_LAST=settings["keep_last"], SAVE_MINUTES=0,
         FINAL_CHECKPOINT=False, CHECKPOINT_EXPORT=True, SAVE_FORMAT="comfy",
         OUTPUT_DIR=str(output), RUN_NAME=cfg["output_name"])
+    if bf16:
+        options.update(PRECISION="bf16", FP16_FIX="none", MEMORY_PROFILE="balanced")
+        options["TEXT_ENCODE"].update(memory="ring", ahead=8)
     # The base recipe's cutoff and uniform_mix are specific to MossTimestep.
     if options["TIMESTEP"] != "moss":
         options["TIMESTEP_KWARGS"] = {}
@@ -66,12 +70,12 @@ def prepare_moss(base, repo, work, paths, plan, cfg, staged):
     configs = repo / "configs/user"
     configs.mkdir(exist_ok=True)
     for name, parent, values in (
-        ("studio", "../moss/recipes/recipes_lora_16g_fp16.py", options),
+        ("studio", "../moss/recipes/" + recipe, options),
         ("studio_data", "studio.py", cache),
     ):
         source = f"from kohakuengine import use_config\nuse_config({parent!r})\n"
         source += "".join(f"{k} = {v!r}\n" for k, v in values.items())
         (configs / f"{name}.py").write_text(source, encoding="utf8")
     print("MOSS-Image Base ·", Path(paths["MODEL"]).name, "·", Path(paths["QWEN3"]).name,
-          "· FP16 online ·", options["STEPS"], "steps")
+          "· BF16 ·" if bf16 else "· FP16 online ·", options["STEPS"], "steps")
     return run_dir

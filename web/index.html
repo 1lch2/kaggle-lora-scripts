@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/static/studio.css" />
     <link rel="stylesheet" href="/static/metrics.css" />
     <script defer src="/static/studio.js"></script>
+    <script defer src="/static/providers.js"></script>
     <script defer src="/static/parameters.js"></script>
     <script defer src="/static/library.js"></script>
     <script defer src="/static/history.js"></script>
@@ -34,31 +35,32 @@
       <div class="side-end">
         <section class="quota" aria-label="每周 GPU 配额">
           <div class="row">
-            <span data-icon="chip">GPU 周配额</span
+            <span data-icon="chip"><span id="quota-title">GPU 周配额</span></span
             ><button id="refresh-quota" class="icon" data-icon="refresh" aria-label="刷新 GPU 配额"></button>
           </div>
           <div id="remaining">读取中…</div>
           <progress max="1" value="0" id="meter" aria-label="剩余 GPU 时间占比"></progress>
           <div class="small" id="reset"></div>
         </section>
-        <div class="user">
-          <span class="avatar">k</span>
-          <div>
-            <strong id="username">Kaggle</strong>
-            <div class="small" id="connection">正在连接</div>
-          </div>
-        </div>
+        <button type="button" class="user" id="provider-picker" aria-haspopup="dialog" title="切换算力提供商" disabled>
+          <span class="avatar" aria-hidden="true">k</span>
+          <span class="identity">
+            <strong id="username">算力提供商</strong>
+            <span class="small" id="connection">正在连接</span>
+          </span>
+          <span data-icon="down" aria-hidden="true"></span>
+        </button>
       </div>
     </aside>
     <main id="main" tabindex="-1">
       <header>
         <div>
-          <h1 id="title">训练配置</h1>
+          <h1 id="title">正在检查账号…</h1>
           <span id="subtitle"></span>
         </div>
         <div class="actions" id="header-tools"></div>
       </header>
-      <section id="train">
+      <section id="train" hidden>
         <form id="training-form" aria-labelledby="title">
           <div class="workspace">
             <div class="stack">
@@ -165,6 +167,21 @@
                 </div>
                 <div class="plan">
                   <dl id="summary"></dl>
+                  <fieldset id="modal-plan" hidden disabled>
+                    <label>单卡 GPU
+                      <select name="gpu">
+                        <option value="L4">L4 · 24 GB</option>
+                        <option value="A10">A10 · 24 GB</option>
+                        <option value="L40S">L40S · 48 GB</option>
+                        <option value="A100-40GB">A100 · 40 GB</option>
+                      </select>
+                    </label>
+                    <div class="fields">
+                      <label>CPU 核数<input type="number" name="cpu" min="1" max="8" required /></label>
+                      <label>内存 (GiB)<input type="number" name="memory_gib" min="8" max="128" required /></label>
+                    </div>
+                  </fieldset>
+                  <fieldset id="kaggle-plan">
                   <label>训练卡数<select name="num_gpus"><option value="2">双卡 · T4 × 2</option><option value="1">单卡 · T4 × 1</option></select></label>
                   <label
                     >环境来源 <small class="soft" id="pack-state"></small><select name="use_pack">
@@ -176,6 +193,7 @@
                   <p class="param-note" id="checkpoint-hint"></p>
                   <label class="net-check"><input type="checkbox" name="internet" />允许联网</label>
                   <p class="fine" id="network-hint"></p>
+                  </fieldset>
                   <label
                     >最长运行时间<span class="suffix"
                       ><input type="number" min="1" max="720" name="timeout_minutes" required /><small
@@ -183,6 +201,7 @@
                       ></span
                     ></label
                   >
+                  <dl id="modal-cost" class="section-gap" hidden></dl>
                   <button type="submit" class="primary submit" data-icon="play">提交训练</button>
                   <p class="fine" id="hint">确认提交后才会使用 GPU 配额</p>
                 </div>

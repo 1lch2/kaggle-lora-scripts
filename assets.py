@@ -8,16 +8,22 @@ import shutil
 import stat
 import tempfile
 import threading
-import zipfile
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from kaggle import api
 from PIL import Image, ImageOps
+from werkzeug.local import LocalProxy
 
-from cloud.data_layout import IMAGE_TYPES, check_zip_encryption
-import zip_passwords
+from cloud.data_layout import IMAGE_TYPES
+
+
+def kaggle_api():
+    # Importing Kaggle authenticates immediately. Local scans and Modal do not need it.
+    from kaggle import api
+    return api
+
+
+api = LocalProxy(kaggle_api)
 
 
 def _pages(fetch):
@@ -209,23 +215,7 @@ def _stage(original, target):
     shutil.copyfile(original, target)
 
 
-def _verify_zip_password(path, password):
-    """Check one small encrypted member to its CRC without extracting files."""
-    try:
-        with zipfile.ZipFile(path) as archive:
-            encrypted = [i for i in archive.infolist() if check_zip_encryption(i) and not i.is_dir()]
-            if not encrypted:
-                raise ValueError("这个 ZIP 未加密，请清空解压密码。工作台不会替原包加密。")
-            with archive.open(min(encrypted, key=lambda i: i.file_size), pwd=password.encode("utf8")) as src:
-                while src.read(65536):
-                    pass
-    except NotImplementedError:
-        raise ValueError("ZIP 压缩方式不受支持，请使用标准 Deflate 压缩") from None
-    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError):
-        raise ValueError("ZIP 解压密码错误或文件损坏，未上传") from None
-
-
-def upload(token, slug, title, paths=None, *, zip_password=""):
+def upload(token, slug, title, paths=None):
     items = _get_scan(token)
     if not 6 <= len(slug) <= 50 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
         raise ValueError("slug 需为 6–50 位小写字母、数字，单词之间可以用短横线")
@@ -245,11 +235,6 @@ def upload(token, slug, title, paths=None, *, zip_password=""):
     originals = {f for item in selected for f in (item.file, item.txt) if f}
     for f in originals:
         f.check()
-    zip_passwords.validate(zip_password)
-    if zip_password:
-        if len(selected) != 1 or not selected[0].name.lower().endswith(".zip"):
-            raise ValueError("只有训练集 ZIP 可以设置解压密码")
-        _verify_zip_password(selected[0].file.path, zip_password)
     cache = Path(__file__).resolve().parent / ".cache"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache, prefix="upload-") as temp:
@@ -268,10 +253,4 @@ def upload(token, slug, title, paths=None, *, zip_password=""):
             raise RuntimeError((result and result.error) or "Kaggle 创建私有 Dataset 失败")
     with _lock:
         _scans.pop(token, None)
-    response = {"ref": ref, "url": result.url or f"https://www.kaggle.com/datasets/{ref}"}
-    if len(selected) == 1 and selected[0].name.lower().endswith(".zip"):
-        try:
-            zip_passwords.save(username, ref, selected[0].name, zip_password)
-        except RuntimeError:
-            response["warning"] = "上传已成功，但本机密码未更新。请在训练配置中检查 ZIP 解压密码。"
-    return response
+    return {"ref": ref, "url": result.url or f"https://www.kaggle.com/datasets/{ref}"}
