@@ -1114,6 +1114,10 @@ dialog h1 {
 .task-name {
   overflow-wrap: anywhere;
 }
+.task-name time {
+  margin-left: 4px;
+  white-space: nowrap;
+}
 .dataset-card {
   display: flex;
   flex-wrap: wrap;

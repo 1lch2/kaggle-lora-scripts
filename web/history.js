@@ -171,8 +171,11 @@ function renderJobs() {
       historyItems
         .map(
           (job, i) => `<article>
-      <div class="panel-title"><h2 class="task-name">${esc(job.name)}</h2>${tag(job.state)}</div>
-      <p class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}${job.created ? ' · ' + dateText(job.created) : ''}</p>
+      <div class="panel-title">
+        <h2 class="task-name">${esc(job.name)}${job.created ? ` <time class="soft" datetime="${esc(job.created)}">${dateText(job.created)}</time>` : ''}</h2>
+        ${tag(job.state)}
+      </div>
+      <p class="muted task-name">${esc(job.ref)} · ${jobVersion(job)}</p>
       ${job.cfg ? `<p class="desc">${esc(job.engine.toUpperCase())} · ${jobHardware(job)} · ${job.cfg.data_zip || job.archive ? 'ZIP 数据集' : esc(job.count) + ' 张图片'} · ${jobDuration(job)} · 上限 ${Math.floor(job.timeout_seconds / 60)} 分钟</p>` : ''}
       ${job.detail ? `<p class="notice section-gap">${esc(job.detail)}</p>` : ''}
       <div class="section-gap actions">${btn('log' + i, '查看日志', 'code')}
@@ -312,6 +315,28 @@ function viewCheckpoints(job) {
   }, '读取中…')
   refresh.click()
 }
+function isModalCheckpoint(job, path) {
+  // MOSS also writes optimizer and resume tensors beside each checkpoint's export/.
+  if (job.engine === 'moss') return /(?:^|\/)export\/[^/]+\.safetensors$/.test(path)
+  const folder = path.split('/').at(-2)
+  if (folder !== job.name && folder?.endsWith('-state')) return false
+  return /\.(safetensors|pt|ckpt)$/.test(path)
+}
+function outputChoices(job, files, previous) {
+  const onModal = job.provider === 'modal'
+  const checkpoints = [], others = []
+  files.forEach((name, i) => {
+    const checkpoint = onModal && isModalCheckpoint(job, name)
+    const checked = previous.get(name) ?? (onModal ? checkpoint : !previous.size)
+    const group = checkpoint ? checkpoints : others
+    group.push(`<label class="check"><input type="checkbox" value="${i}" ${checked ? 'checked' : ''}>${esc(name)}</label>`)
+  })
+  const choices = (rows) => `<div class="choices">${rows.join('')}</div>`
+  if (!onModal) return choices(others)
+  return `<h3>检查点与最终权重 <span class="muted">(${checkpoints.length})</span></h3>
+    ${checkpoints.length ? choices(checkpoints) : '<p class="muted">暂无已保存的权重。</p>'}
+    ${others.length ? `<h3>其他文件 <span class="muted">(${others.length})</span></h3>${choices(others)}` : ''}`
+}
 function viewOutputs(job) {
   const onModal = job.provider === 'modal'
   modal(
@@ -347,7 +372,7 @@ function viewOutputs(job) {
     if (!active()) return
     $('#output-state').innerHTML = tag(result.state)
     const running = ongoing(result.state)
-    const previous = files.length ? new Set(selected()) : null
+    const previous = new Map($$('.choices input', list).map(box => [files[box.value], box.checked]))
     files = result.files
     if (!files.length && !result.has_log) {
       list.innerHTML = `<p class="notice">${running
@@ -359,10 +384,8 @@ function viewOutputs(job) {
     list.innerHTML = `${running ? '<p class="notice">仅列出当前可用文件，任务结束后请刷新查看最终结果。</p>' : ''}
       ${files.length ? `<div class="row"><label class="check"><input id="output-all" type="checkbox">全选</label>
         <span class="muted" id="output-count"></span></div>
-        <div class="choices">${files.map((name, i) =>
-          `<label class="check"><input type="checkbox" value="${i}" ${!previous || previous.has(name) ? 'checked' : ''}>${esc(name)}</label>`,
-        ).join('')}</div>` : '<p>当前只有运行日志。</p>'}
-      <p class="muted">保存到项目 output/ 下的新目录。${onModal ? 'checkpoints/ 中的文件来自独立检查点卷。' : 'Kaggle 提供的 Notebook 日志会一并保存。'}</p>`
+        ${outputChoices(job, files, previous)}` : '<p>当前只有运行日志。</p>'}
+      <p class="muted">保存到项目 output/ 下的新目录。${onModal ? '默认只勾选 LoRA 权重，训练状态、日志和配置可按需选择。' : 'Kaggle 提供的 Notebook 日志会一并保存。'}</p>`
     save.textContent = files.length ? '下载选中项' : '下载日志'
     save.disabled = false
     if (!files.length) return
