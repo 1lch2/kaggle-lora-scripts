@@ -105,7 +105,7 @@ def loads(text):
     if comment:
         c.update(meta)
     elif fields.get("model_train_type") == "moss-lora":
-        c.update(training.MOSS_DEFAULTS, engine="moss")
+        c.update(jobs.moss_defaults(c.get("provider")), engine="moss")
     elif "qwen3" not in fields and fields.get("network_module") in ("networks.lora", "networks.dylora", "networks.oft"):
         c["engine"] = "sdxl"
     for key in (set(training.BASIC) - {"resolution"}) | {"output_name", "dataset_repeats"}:

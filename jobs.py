@@ -41,11 +41,18 @@ def defaults(provider="kaggle"):
                 use_pack=False, timeout_minutes=120, num_gpus=2, height=0, internet=False, advanced={},
                 data_groups=[], data_zip=False, checkpoint_sync=True)
     if provider == "modal":
-        cfg.update(provider="modal", modal=dict(gpu="L40S", cpu=2, memory_gib=32),
-                   num_gpus=1, checkpoint_sync=False)
+        cfg.update(provider="modal", modal=dict(gpu="L4", cpu=2, memory_gib=16),
+                   resolution=1024, train_batch_size=8, num_gpus=1, checkpoint_sync=False)
     elif provider != "kaggle":
         raise ValueError("不支持的算力提供商")
     return cfg
+
+
+def moss_defaults(provider):
+    if provider == "modal":
+        base = defaults(provider)
+        return dict(training.MOSS_DEFAULTS, modal=base["modal"], train_batch_size=base["train_batch_size"])
+    return training.MOSS_DEFAULTS
 
 
 def migrate_config(cfg):
@@ -89,7 +96,7 @@ def normalize(cfg):
     if not modal:
         cfg.pop("provider", None)
     if cfg.get("engine") == "moss":
-        base.update(training.MOSS_DEFAULTS)
+        base.update(moss_defaults(provider))
     if cfg.keys() - base.keys():
         raise ValueError("未识别的训练参数：" + ", ".join(sorted(cfg.keys() - base.keys())))
     c = base | cfg

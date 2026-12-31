@@ -1,5 +1,6 @@
 """Submit one Modal FunctionCall per Studio training job and track its durable artifacts."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from io import BytesIO
 import json
 import re
@@ -107,6 +108,7 @@ def list_jobs():
 
 def _finish(job):
     """Also handle termination before the worker's finally block ran."""
+    job.setdefault("finished", datetime.now(timezone.utc).isoformat())
     if not job.get("inputs_cleaned"):
         job["inputs_cleaned"] = storage.cleanup(_id(job["ref"])) is not False
     job.pop("pending_sync", None)
@@ -186,10 +188,12 @@ def submit(cfg, estimated_cost, *, expected_workspace):
         job_id = f"lora-{engine}-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(6)}"
         timeout = 60 * saved["timeout_minutes"]
         fn = modal.Function.from_name(runtime.APP, runtime.FUNCTIONS[engine], environment_name=runtime.ENV)
-        fn = fn.with_options(cpu=spec["cpu"], memory=spec["memory_gib"] * 1024, gpu=spec["gpu"], timeout=timeout)
+        # Function metrics aggregate all calls of a variant. Keep concurrent runs separate.
+        fn = fn.with_options(cpu=spec["cpu"], memory=spec["memory_gib"] * 1024, gpu=spec["gpu"], timeout=timeout,
+                             env={"STUDIO_JOB_ID": job_id})
         fn.hydrate()
         job = dict(provider="modal", workspace=owner, environment=runtime.ENV, ref="modal/" + job_id,
-                   image=runtime.IMAGES[engine],
+                   image=runtime.IMAGES[engine], function_id=fn.object_id,
                    name=saved["output_name"], engine=engine, created=now.isoformat(), version=1,
                    url=f"https://modal.com/apps/{owner}/{runtime.ENV}", cfg=saved, timeout_seconds=timeout,
                    estimated_cost=estimated_cost, state="UNKNOWN", detail="待确认提交状态", call_id=None)
@@ -198,6 +202,7 @@ def submit(cfg, estimated_cost, *, expected_workspace):
             if owner != _owner():
                 raise ValueError("Modal 工作区已变化，请重新确认提交")
             compiled = jobs._plan(saved)
+            job["max_train_steps"] = compiled["settings"].get("max_train_steps")
             _publish(job)
             _save(job)
         except Exception:
@@ -230,7 +235,8 @@ def _input(call, job):
     # Call graphs can lag. Only use a matching root, never another call in the graph.
     for node in call.get_call_graph():
         if node.function_call_id == job["call_id"]:
-            if node.function_name != runtime.FUNCTIONS[job["engine"]]:
+            name = runtime.FUNCTIONS[job["engine"]]
+            if node.function_name not in (name, "modal_app." + name):
                 raise ValueError("Modal 调用与训练入口不匹配")
             return node
 
@@ -332,10 +338,56 @@ def logs(ref):
     return _log(_lookup(ref))[0]
 
 
+_NATIVE_FIELDS = {
+    "gpu_memory_avg": ("0/memory_used", 1024),  # GiB to MiB
+    "gpu_utilization_avg": ("0/utilization", 100),
+    "gpu_power_avg": ("0/power", 1),
+    "gpu_temperature_avg": ("0/temperature", 1),
+    "memory_usage_avg": ("host/memory_used", 1024),
+}
+
+
+@lru_cache(maxsize=32)
+def _native_metrics(function_id, since, until, refresh_minute):
+    import modal
+
+    # The SDK returns only complete UTC buckets and limits each series to 500 points.
+    minutes = (until - since).total_seconds() / 60
+    width = next(n for n in (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60) if minutes <= 499 * n)
+    data = modal.Function.from_id(function_id).metrics.export(
+        since=since, until=until, groups=["gpu", "memory"], bucket_size=timedelta(minutes=width))
+    series = {}
+    for name, (key, scale) in _NATIVE_FIELDS.items():
+        if name in data.series:
+            points = [(max(0, int((p.time - since).total_seconds())), round(p.value * scale, 3))
+                      for p in data.series[name].points if p.value is not None]
+            if points:
+                series[key] = points
+    return series, width
+
+
 def metrics(ref, marker="LORA_TB "):
     job = _lookup(ref)
     points = _log(job, marker)[1]
-    return dict(state=job["state"], series={k: sorted(v.items()) for k, v in points.items()})
+    result = dict(state=job["state"], series={k: sorted(v.items()) for k, v in points.items()})
+    if marker != "LORA_GPU " or not job.get("function_id"):
+        return result
+    start = datetime.fromisoformat(job["created"])
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    # Include the final minute. Modal may publish the last observations after the call has finished.
+    end = start + timedelta(seconds=job["timeout_seconds"], hours=1)
+    if job.get("finished"):
+        end = min(end, datetime.fromisoformat(job["finished"]))
+    until = (min(now, end) + timedelta(minutes=1)).replace(second=0, microsecond=0)
+    if until > start:
+        try:
+            native, width = _native_metrics(job["function_id"], start, until, now)
+        except Exception:
+            result["warning"] = "暂时无法读取 Modal 原生指标，显示容器采样。"
+        else:
+            # Keep the higher-frequency trace available for short jobs and peaks.
+            result.update(native=native, bucket_minutes=width)
+    return result
 
 
 def _files(job_id):

@@ -488,7 +488,7 @@ function summary() {
     const precision = provider === 'modal'
       ? '使用 BF16 底模和 Qwen3.5 文本编码器，VAE 使用 FP32。关闭 FP16 残差缩放'
       : '缓存 Qwen3.5 INT8 文本嵌入和潜变量，启用 FP16 在线修正'
-    hints.push(`KohakuMossTrainer 按原图比例分桶，目标面积为 ${cfg.resolution} × ${cfg.resolution}，小图不放大。${precision}，仅训练 DiT LoRA。单卡批量为 1，使用 ${cfg.optimizer_type}。每步指标见 TensorBoard。`)
+    hints.push(`KohakuMossTrainer 按原图比例分桶，目标面积为 ${cfg.resolution} × ${cfg.resolution}，小图不放大。${precision}，仅训练 DiT LoRA。单卡批量为 ${cfg.train_batch_size}，使用 ${cfg.optimizer_type}。每步指标见 TensorBoard。`)
   } else {
     if (provider === 'modal') hints.push('单卡 BF16 混合精度训练。LoRA 保存精度可在「更多训练参数」中单独调整。')
     if (fixed) hints.push('自定义总步数会覆盖训练轮数。')
@@ -544,6 +544,7 @@ $('#restore').onclick = () => {
   ]
   const defaults = cfg.engine === 'moss' ? { ...defaultCfg, ...mossDefaults } : defaultCfg
   for (const key of keys) cfg[key] = key === 'advanced' ? {} : defaults[key]
+  if (provider === 'modal') cfg.modal = { ...defaults.modal, cpu: cfg.modal.cpu }
   renderConfig()
   summary()
   cacheDraft()

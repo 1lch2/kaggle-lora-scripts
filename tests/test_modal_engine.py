@@ -90,7 +90,7 @@ class ModalEngineChecks(TestCase):
 
     def test_moss_uses_bf16_recipe_and_separate_checkpoints(self):
         cfg = config("moss")
-        cfg.update(data_zip=True, train_data_dir="data.zip", advanced={"save_every_n_steps": 4})
+        cfg.update(data_zip=True, train_data_dir="data.zip", train_batch_size=4, advanced={"save_every_n_steps": 4})
         run_dir = self.ckpt / "lora/my_lora"
         calls = []
 
@@ -111,6 +111,7 @@ class ModalEngineChecks(TestCase):
         self.assertEqual((values["PRECISION"], values["TEXT_ENCODE"]["dtype"], values["VAE_DTYPE"]),
                          ("bf16", "bf16", "fp32"))
         self.assertEqual((values["FP16_FIX"], values["SAVE_EVERY"]), ("none", 4))
+        self.assertEqual((values["BATCH_SIZE"], values["GRAD_ACC"]), (4, 1))
         self.assertTrue((self.out / "lora/my_lora/export/my_lora-comfy.safetensors").is_file())
         self.assertFalse((self.out / "lora/my_lora/checkpoints").exists())
 

@@ -31,7 +31,7 @@ def preflight(engine):
         next(Path("/"+mount).iterdir(), None)
     probe = "import torch; assert not torch.cuda.is_available(); print(torch.__version__)"
     if engine == "anima":
-        probe += "; import accelerate, tensorboard"
+        probe += "; import accelerate, tensorboard, prodigyopt"
     else:
         probe += "; import kohakuengine"
     return subprocess.check_output([python, "-c", probe], cwd=repo, text=True).strip()

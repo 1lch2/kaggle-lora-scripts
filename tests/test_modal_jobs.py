@@ -1,5 +1,6 @@
 """Exercise the job lifecycle with no network, credentials or GPU."""
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -50,6 +51,7 @@ class ModalJobTests(TestCase):
         self.stage = self.enterContext(patch.object(mj.storage, "stage", return_value=6))
         self.cleanup = self.enterContext(patch.object(mj.storage, "cleanup", return_value=True))
         self.function = self.enterContext(patch.object(modal, "Function")).from_name.return_value
+        self.function.with_options.return_value.object_id = "fu-job"
         self.call = self.enterContext(patch.object(modal, "FunctionCall")).from_id.return_value
         self.call.object_id = "fc-single"
         self.node = SimpleNamespace(function_name=mj.runtime.FUNCTIONS["anima"], function_call_id="fc-single",
@@ -67,10 +69,13 @@ class ModalJobTests(TestCase):
     def test_single_call_and_duplicate_suppression(self):
         job = self.submit()
         self.assertEqual(job["state"], "QUEUED")
-        self.function.with_options.assert_called_once_with(cpu=2, memory=32768, gpu="L40S", timeout=7200)
         job_id, cfg, plan = self.spawn.call_args.args
+        self.function.with_options.assert_called_once_with(cpu=2, memory=16384, gpu="L4", timeout=7200,
+                                                           env={"STUDIO_JOB_ID": job_id})
+        self.assertEqual(job["function_id"], "fu-job")
         self.assertEqual(job["ref"], "modal/" + job_id)
         self.assertEqual(cfg["data_ref"], "")
+        self.assertEqual(cfg["train_batch_size"], 8)
         self.assertEqual(plan["settings"]["mixed_precision"], "bf16")
         self.assertNotIn("scan-token", json.dumps(mj.list_jobs()))
         self.assertNotIn(b"scan-token", self.out.files[f"/{job_id}/job.json"])
@@ -99,6 +104,30 @@ class ModalJobTests(TestCase):
             mj.sync()
             self.cleanup.assert_called_once_with(job_id)
 
+    def test_native_and_sampled_metrics_are_separate(self):
+        self.enterContext(patch.object(mj, "_native_metrics", wraps=mj._native_metrics.__wrapped__))
+        self.cfg["advanced"]["ui_custom_params"] = "max_train_steps = 20"
+        job = self.submit()
+        self.assertEqual(job["max_train_steps"], 20)
+        root = "/" + mj._id(job["ref"]) + "/"
+        self.out.files[root + "train.log"] = b'LORA_GPU {"step":5,"values":{"0/utilization":99,"0/clock":1200}}\n'
+        start = datetime.fromisoformat(job["created"])
+        def sample(value):
+            return SimpleNamespace(points=[SimpleNamespace(time=start, value=value),
+                                           SimpleNamespace(time=start + timedelta(minutes=1), value=None)])
+        export = modal.Function.from_id.return_value.metrics.export
+        export.return_value.series = dict(gpu_utilization_avg=sample(.85), gpu_memory_avg=sample(11.5),
+                                          memory_usage_avg=sample(6), gpu_temperature_avg=sample(0))
+        result = mj.metrics(job["ref"], "LORA_GPU ")
+        modal.Function.from_id.assert_called_once_with(job["function_id"])
+        self.assertEqual(result["native"], {"0/utilization": [(0, 85)], "0/memory_used": [(0, 11776)],
+                                             "host/memory_used": [(0, 6144)], "0/temperature": [(0, 0)]})
+        self.assertEqual(result["series"], {"0/clock": [(5, 1200)], "0/utilization": [(5, 99)]})
+        export.side_effect = RuntimeError("unavailable")
+        fallback = mj.metrics(job["ref"], "LORA_GPU ")
+        self.assertIn("warning", fallback)
+        self.assertEqual(fallback["series"], result["series"])
+
     def test_workspace_mismatch_and_unrelated_function(self):
         self.owner.return_value = "other"
         with self.assertRaisesRegex(ValueError, "工作区已变化"):
@@ -114,6 +143,16 @@ class ModalJobTests(TestCase):
         with self.assertRaisesRegex(ValueError, "未找到"):
             mj.cancel(ref)
         self.call.cancel.assert_not_called()
+
+    def test_deployed_module_name_with_running_worker_and_delayed_task_id(self):
+        job = self.submit()
+        self.node.function_name = "modal_app.train_anima"
+        self.node.task_id = ""
+        self.out.files[f"/{mj._id(job['ref'])}/status.json"] = b'{"state":"RUNNING","call_id":"fc-single"}'
+        self.assertEqual(mj.status(job["ref"])["state"], "RUNNING")
+        self.node.function_name = "modal_app.train_moss"
+        with self.assertRaisesRegex(ValueError, "入口不匹配"):
+            mj.status(job["ref"])
 
     def test_timeout_without_worker_and_retry_cleanup(self):
         job = self.submit()

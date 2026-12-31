@@ -38,14 +38,14 @@ class ModalWebTests(TestCase):
         self.assertEqual(self.post("preview", cfg=self.cfg).status_code, 200)
 
     def test_confirmation_workspace_and_current_cost_required(self):
-        q = dict(username="studio", rates=dict(L40S=2, cpu=.05, memory=.01), remaining=4)
-        params = dict(cfg=self.cfg, workspace="studio", estimated_cost=4.84, confirm="MODAL")
+        q = dict(username="studio", rates=dict(L4=2, cpu=.05, memory=.01), remaining=4)
+        params = dict(cfg=self.cfg, workspace="studio", estimated_cost=4.52, confirm="MODAL")
         with patch.object(modal_runtime, "quota", return_value=q), patch("modal_jobs.submit", return_value={}) as submit:
             for bad in (dict(confirm="T4"), dict(workspace="other"), dict(estimated_cost=4), {}):
                 self.assertEqual(self.post("submit", **(params | bad)).status_code, 400)
             submit.assert_not_called()
             self.assertEqual(self.post("submit", **params, allow_overage=True).status_code, 200)
-            submit.assert_called_once_with(self.cfg, 4.84, expected_workspace="studio")
+            submit.assert_called_once_with(self.cfg, 4.52, expected_workspace="studio")
 
     def test_local_selection_and_staging(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()

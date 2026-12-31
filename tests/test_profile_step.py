@@ -25,6 +25,7 @@ class StepTimerTests(TestCase):
             timer.end(48, .2, False)
             first, second = map(json.loads, (Path(folder) / "steps-rank1.jsonl").read_text().splitlines())
         self.assertEqual((first["step"], first["microbatches"], first["seconds"], first["gap_s"]), (47, 2, 11, 1))
+        self.assertEqual((first["samples"], second["samples"]), (2, 1))
         self.assertEqual((first["forward_s"], first["reduce_s"], first["optimizer_s"]), (2, 1, 2))
         self.assertTrue(first["skipped"])
         self.assertIsNone(first["loss"])

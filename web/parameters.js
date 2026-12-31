@@ -52,7 +52,8 @@ function drawParameters() {
   $('#resolution-label').textContent = moss ? '目标分辨率' : '分辨率 · 宽'
   fields.namedItem('resolution').max = moss ? 1024 : 2048
   for (const [key, value] of Object.entries(mossDefaults)) {
-    if (key === 'resolution' || key === 'lr_scheduler') continue
+    if (key === 'resolution' || key === 'lr_scheduler' || key === 'modal') continue
+    if (provider === 'modal' && key === 'train_batch_size') continue
     if (moss) cfg[key] = value
     const control = fields.namedItem(key)
     control.disabled = moss

@@ -39,7 +39,7 @@ def prepare_moss(base, repo, work, paths, plan, cfg, staged):
     options = dict(
         WEIGHTS=str(models), BASE_PRECISION="auto", INT8_COMPUTE=False,
         DATASETS=[dict(source="kohya", path=str(data), repeat_prefix="first", txt_as=caption["template"])],
-        TARGET_AREA=cfg["resolution"] ** 2, UPSCALE="never", BATCHING="count", BATCH_SIZE=1,
+        TARGET_AREA=cfg["resolution"] ** 2, UPSCALE="never", BATCHING="count", BATCH_SIZE=cfg["train_batch_size"],
         CACHE_DIR=str(base / "cache"), CAPTION_VARIANTS=settings.get("caption_variants", 1), CAPTION=caption,
         TEXT_DROP=settings["caption_dropout_rate"], FLIP=settings["flip_aug"],
         TEXT_ENCODE=dict(precision="auto", dtype=settings["mixed_precision"], int8_compute=False),

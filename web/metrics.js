@@ -87,7 +87,7 @@ function elapsed(seconds) {
   return parts.map(n => String(n).padStart(2, '0')).join(':')
 }
 
-function updateGpuCharts(series, grid, cards) {
+function updateGpuCharts(series, grid, cards, native, width) {
   const devices = [...new Set(Object.keys(series).map(key => key.split('/')[0]))].sort()
   const visible = new Set()
   let latest = 0
@@ -99,16 +99,18 @@ function updateGpuCharts(series, grid, cards) {
       latest = Math.max(latest, points.at(-1)[0])
       const total = series[device + '/memory_total']?.at(-1)?.[1]
       const capacity = field === 'memory_used' && total ? ' · 共 ' + total + ' MiB' : ''
+      const title = device === 'host' ? '容器内存占用' : `GPU ${device} · ${label}`
       if (!cards.has(key)) {
-        const card = metricChart(`GPU ${device} · ${label}`, Number(device) % 2, unit)
+        const card = metricChart(title, device === 'host' ? 1 : Number(device) % 2, unit)
         cards.set(key, card)
       }
       const card = cards.get(key)
       const before = grid.children[visible.size]
       if (before !== card) grid.insertBefore(card, before || null)
       visible.add(key)
-      card.style.setProperty('--gpu-column', devices.length === 2 ? devices.indexOf(device) + 1 : 'auto')
-      card.draw(points, unit === '%' ? 100 : field === 'memory_used' ? total : null, capacity)
+      card.style.setProperty('--gpu-column', devices.length === 2 && !devices.includes('host') ? devices.indexOf(device) + 1 : 'auto')
+      const source = native?.[key] ? ` · Modal ${width} 分钟均值` : ''
+      card.draw(points, unit === '%' ? 100 : field === 'memory_used' ? total : null, capacity + source)
     }
   }
   for (const [key, card] of cards) {
@@ -117,7 +119,7 @@ function updateGpuCharts(series, grid, cards) {
       cards.delete(key)
     }
   }
-  $('#metrics-step').textContent = cards.size ? '已采样至 ' + elapsed(latest) + ' · 每 5 秒采样' : ''
+  $('#metrics-step').textContent = cards.size ? '已采样至 ' + elapsed(latest) + (native ? '' : ' · 每 5 秒采样') : ''
 }
 
 function monitorMetrics(job) {
@@ -159,8 +161,23 @@ function monitorMetrics(job) {
   }
   info.textContent = gpu ? '正在读取 GPU 采样…' : '正在读取训练指标…'
 
-  function update(series) {
+  function update(series, result) {
     if (gpu) {
+      const native = result.native
+      if (job.provider === 'modal' && native && Object.keys(native).length) {
+        if (filter.hidden) {
+          filter.replaceChildren(new Option('优先显示 Modal 原生指标', 'native'), new Option('容器采样 · 每 5 秒', 'samples'))
+          filter.hidden = false
+        }
+        filter.onchange = () => update(series, result)
+        if (filter.value === 'native') {
+          updateGpuCharts({ ...series, ...native }, grid, cards, native, result.bucket_minutes)
+          info.textContent = '原生均值从任务提交起计时，首尾不足整段时可能偏低。其余指标从容器开始采样时计时。查看短时峰值可切换到每 5 秒采样。'
+          return
+        }
+      } else {
+        filter.hidden = true
+      }
       updateGpuCharts(series, grid, cards)
       info.textContent = cards.size ? '' : running()
         ? '等待 GPU 采样。只有更新后新提交的训练任务会记录性能数据。'
@@ -225,8 +242,9 @@ function monitorMetrics(job) {
       if (!active()) return
       state = result.state || state
       $('#metrics-state').innerHTML = tag(state)
-      update(result.series)
-      warning.hidden = true
+      update(result.series, result)
+      warning.hidden = !result.warning
+      warning.textContent = result.warning || ''
       stamp.textContent = new Date().toLocaleTimeString('zh-CN') + ' 更新' + (running() ? ` · 每 ${interval} 秒刷新` : '')
     } catch (e) {
       if (!active()) return

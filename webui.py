@@ -155,7 +155,7 @@ def config():
         return dict(defaults=jobs.defaults("modal"), username=modal_runtime.workspace(),
                     environment=modal_runtime.ENV, schemas=training.schemas_for("modal"),
                     weights={}, model_defaults=modal_storage.model_defaults(), aliases=jobs.ALIASES,
-                    moss_defaults=training.MOSS_DEFAULTS, moss_files=training.MOSS_MODAL_FILES,
+                    moss_defaults=jobs.moss_defaults("modal"), moss_files=training.MOSS_MODAL_FILES,
                     moss_dit_files=[training.MOSS_MODAL_FILES["pretrained_model_name_or_path"]])
     username = assets.api.get_config_value("username")
     weights = {}

@@ -43,7 +43,7 @@ SCHEMAS["moss"] = [
         _moss_choice("lr_scheduler", "学习率计划", {"constant": "恒定", "cosine": "余弦衰减"}),
         _moss_number("max_train_steps", "最大训练步数", 20, "按优化器更新次数结束训练。", min=1),
         _moss_number("gradient_accumulation_steps", "梯度累积步数", 1,
-                     "每次更新前累积的样本数，单卡 Batch Size 固定为 1。", min=1),
+                     "每次更新前累积的批次数，Kaggle 单卡 Batch Size 固定为 1。", min=1),
         _moss_number("lr_warmup_steps", "学习率预热步数", 0, "须小于最大训练步数，0 关闭预热。"),
         _moss_number("max_grad_norm", "梯度裁剪阈值", 1.0, "0 关闭梯度裁剪。", step=0.01),
         _moss_number("weight_decay", "权重衰减", 0.01, step=0.001),
@@ -225,6 +225,8 @@ def active(c):
             result[k] = value
     if c["engine"] == "moss":
         for k, value in MOSS_DEFAULTS.items():
+            if k == "train_batch_size" and c.get("provider") == "modal":
+                continue
             if k not in ("lr_scheduler", "resolution") and c[k] != value:
                 raise ValueError(f"MOSS-Image 当前仅支持 {k} = {value}")
         if c["resolution"] > 1024:

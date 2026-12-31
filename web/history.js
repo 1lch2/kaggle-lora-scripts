@@ -106,6 +106,7 @@ function renderRecent() {
 }
 const jobVersion = (job) => job.provider === 'modal' ? 'Modal' : job.engine === 'check' ? '最新版本' : 'v' + esc(job.version)
 function jobDuration(job) {
+  if (job.max_train_steps) return esc(job.max_train_steps) + ' 步'
   if (job.engine !== 'moss') return esc(job.cfg.max_train_epochs ?? job.cfg.epochs) + ' 轮'
   const steps = job.cfg.advanced?.max_train_steps ?? schemas.moss.flatMap(g => g.fields).find(f => f.key === 'max_train_steps').defaultValue
   return esc(steps) + ' 步'

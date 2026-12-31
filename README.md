@@ -9,7 +9,7 @@ Windows 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后
 1. 在 [Modal](https://modal.com/) 完成信用卡验证并设置消费限制。工作台按 Starter 每月 30 美元和本月已抵扣额度估算剩余金额。提交前会按所选 GPU、CPU、主机内存和时限估价。实际费用、账单延迟和消费上限以 [Modal 账单](https://modal.com/settings/usage) 为准。
 2. 在「运行环境」检查当前工作区的 `main` 环境。首次部署需要已有两个命名镜像 `lora-kohya:26863d6df9e7` 和 `lora-moss:78416a26f947`。点击「部署训练入口」或「更新训练入口」会准备存储卷、部署私有应用 `lora-studio` 并通过 CPU 检查两个训练环境。部署不申请 GPU。
 3. 在「模型库」核对 `lora-models` 中的底模、文本编码器和 VAE，训练时只读挂载。选择本机图文对或普通 ZIP。确认提交后才会把选中的图文对或完整 ZIP 上传到 `lora-inputs`。重启工作台后需重新选择训练集。
-4. Anima、MOSS-Image 使用单卡 BF16 混合精度，可选 L4、A10、L40S、A100 40GB。默认 L40S、2 核、32 GiB 主机内存、120 分钟。Anima 默认每轮保存，MOSS 默认每 10 步保存，保留最近 3 份。MOSS 保存间隔设为 0 时仅导出最终 LoRA。
+4. Anima、MOSS-Image 使用单卡 BF16 混合精度，默认 L4、单卡批量 8、分辨率 1024 px、2 核 CPU、16 GiB 主机内存，时限 120 分钟。也可选择 A10、L40S、A100 40GB。Anima 默认每轮保存。MOSS 默认每 10 步保存，保留最近 3 份，保存间隔设为 0 时仅导出最终 LoRA。
 5. 在「任务记录」查看日志、停止训练或下载「输出和检查点」。任务使用单次调用容器，结束后自动释放。正常退出会清理本次临时训练集，强制终止后由工作台同步任务时补清理。最终权重与日志放在 `lora-outputs`，中途权重和训练状态持久保存在 `lora-checkpoints`。容器中断后不会自动续训。**删除任务也会删除该任务的云端输出与检查点**，需要保留的文件请先下载。
 
 ## 第一次连接 Kaggle
